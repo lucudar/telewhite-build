@@ -526,6 +526,7 @@ jobs:
         if: (env.UPLOAD_ARTIFACT == 'true') || (github.ref == 'refs/heads/nightly')
         shell: pwsh
         run: |
+          trap { Write-Output "::error title=Move artifact::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           $src = Join-Path $env:TBUILD $env:REPO_NAME
           $out = Join-Path $src 'out\Release'
           New-Item -ItemType Directory -Force -Path artifact, symbols | Out-Null
@@ -562,6 +563,7 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         shell: pwsh
         run: |
+          trap { Write-Output "::error title=Release files::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           $src = Join-Path $env:TBUILD $env:REPO_NAME
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Compress-Archive -Path artifact\* -DestinationPath release\Telewhite-x64.zip -Force
@@ -577,23 +579,34 @@ jobs:
 
           $iss = Join-Path $src 'Telegram\build\telewhite_setup.iss'
           if (Test-Path $iss) {
+            # Inno Setup 6 or 7 (the runner image has 7 now), wherever it is.
             $find = {
-              @(
-                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-                "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-              ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+              $found = @(Get-Command ISCC.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+              foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+                if ($root) {
+                  $found += @(Get-ChildItem -Path (Join-Path $root 'Inno Setup *\ISCC.exe') -ErrorAction SilentlyContinue |
+                    Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+                }
+              }
+              $found | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
             }
             $iscc = & $find
             if (-not $iscc) {
               choco install innosetup --no-progress -y | Out-Host
               $iscc = & $find
             }
-            if (-not $iscc) { throw 'Inno Setup 6 is not found.' }
+            if (-not $iscc) { throw 'Inno Setup (ISCC.exe) is not found.' }
+            Write-Output "Inno Setup: $iscc"
             $artifact = (Resolve-Path artifact).Path
             $output = (Resolve-Path release).Path
-            & $iscc /Qp "/DMyAppVersion=$version" "/DMySourceSha=$env:SOURCE_SHA" "/DReleasePath=$artifact" "/DOutputDir=$output" $iss
-            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE." }
+            $log = & $iscc /Q "/DMyAppVersion=$version" "/DMySourceSha=$env:SOURCE_SHA" "/DReleasePath=$artifact" "/DOutputDir=$output" $iss 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $log | Out-Host
+            if ($code -ne 0) {
+              $tail = ($log | Select-Object -Last 8) -join '%0A'
+              Write-Output "::error title=Installer::ISCC failed with $code.%0A$tail"
+              throw "ISCC failed with $code."
+            }
           } else {
             Write-Output '::warning title=Installer::No telewhite_setup.iss in these sources, the release goes without the installer.'
           }
@@ -613,6 +626,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          trap { Write-Output "::error title=Publish release::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           $repo = $env:GITHUB_REPOSITORY
           $full = $env:SOURCE_FULL_SHA
           $status = gh api "repos/lucudar/tdesktop/compare/$full...dev" --jq .status 2>$null
