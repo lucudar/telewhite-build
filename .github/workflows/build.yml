@@ -39,6 +39,9 @@ jobs:
       UPLOAD_ARTIFACT: "true"
       ONLY_CACHE: "false"
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      # A build time patch of Telewhite that no longer applies fails the
+      # build instead of a green build without the feature.
+      TELEWHITE_STRICT: "1"
 
     defaults:
       run:
@@ -81,7 +84,20 @@ jobs:
         run: |
           SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse --short=10 HEAD)
           echo "SOURCE_SHA=$SHA" >> $GITHUB_ENV
+          echo "SOURCE_FULL_SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse HEAD)" >> $GITHUB_ENV
           echo "Сборка lucudar/tdesktop: \`$SOURCE_REF\` @ \`$SHA\`" >> $GITHUB_STEP_SUMMARY
+
+      # Seconds instead of hours: every build time patch must still apply
+      # to these sources, before the libraries and the compiler.
+      - name: Telewhite patches check.
+        shell: bash
+        run: |
+          CHECK="$TBUILD/$REPO_NAME/Telegram/build/telewhite_check.py"
+          if [ ! -f "$CHECK" ]; then
+            echo "No telewhite_check.py in these sources, skipped."
+            exit 0
+          fi
+          python "$CHECK" --root "$TBUILD/$REPO_NAME"
 
       - name: First set up.
         shell: bash
@@ -508,11 +524,31 @@ jobs:
 
       - name: Move artifact.
         if: (env.UPLOAD_ARTIFACT == 'true') || (github.ref == 'refs/heads/nightly')
+        shell: pwsh
         run: |
-          set OUT=%TBUILD%\%REPO_NAME%\out\Release
-          mkdir artifact
-          move %OUT%\Telegram.exe artifact/
-          if exist %OUT%\Updater.exe move %OUT%\Updater.exe artifact/
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          $out = Join-Path $src 'out\Release'
+          New-Item -ItemType Directory -Force -Path artifact, symbols | Out-Null
+          # Batch 43 renamed the exe, older sources still build Telegram.exe.
+          if (Test-Path (Join-Path $out 'Telewhite.exe')) {
+            Move-Item (Join-Path $out 'Telewhite.exe') artifact\Telewhite.exe
+          } else {
+            Move-Item (Join-Path $out 'Telegram.exe') artifact\Telewhite.exe
+          }
+          Copy-Item (Join-Path $src 'LICENSE') artifact\LICENSE.txt
+          $d3d = Join-Path $out 'modules\x64\d3d\d3dcompiler_47.dll'
+          if (Test-Path $d3d) {
+            New-Item -ItemType Directory -Force -Path artifact\modules\x64\d3d | Out-Null
+            Copy-Item $d3d artifact\modules\x64\d3d\
+          }
+          # The linker map of this exe for build/telewhite_symbolize.py.
+          $map = Get-ChildItem -Path (Join-Path $src 'out') -Recurse -File -Include 'Telewhite.map', 'Telegram.map' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($map) {
+            Move-Item $map.FullName symbols\Telewhite.map
+          } else {
+            Write-Output '::warning title=Linker map::No Telewhite.map, the release goes without it.'
+          }
       - uses: actions/upload-artifact@v7
         name: Upload artifact.
         if: (env.UPLOAD_ARTIFACT == 'true') || (github.ref == 'refs/heads/nightly')
@@ -521,19 +557,104 @@ jobs:
           path: artifact\
           retention-days: 7
 
-      # The same build as a public release "latest": install.ps1 downloads it
-      # without the browser "downloaded from the internet" mark.
+      # The installer, the portable zip, the linker map and SHA256SUMS.txt.
+      - name: Release files.
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Compress-Archive -Path artifact\* -DestinationPath release\Telewhite-x64.zip -Force
+          if (Test-Path symbols\Telewhite.map) {
+            Compress-Archive -Path symbols\Telewhite.map -DestinationPath release\Telewhite-x64-map.zip -Force
+          }
+
+          $version = [regex]::Match(
+            (Get-Content -Raw (Join-Path $src 'Telegram\SourceFiles\core\version.h')),
+            'AppVersionStr = "([0-9.]+)"').Groups[1].Value
+          if (-not $version) { $version = '0.0.0' }
+          "TELEWHITE_VERSION=$version" >> $env:GITHUB_ENV
+
+          $iss = Join-Path $src 'Telegram\build\telewhite_setup.iss'
+          if (Test-Path $iss) {
+            $find = {
+              @(
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+              ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            $iscc = & $find
+            if (-not $iscc) {
+              choco install innosetup --no-progress -y | Out-Host
+              $iscc = & $find
+            }
+            if (-not $iscc) { throw 'Inno Setup 6 is not found.' }
+            $artifact = (Resolve-Path artifact).Path
+            $output = (Resolve-Path release).Path
+            & $iscc /Qp "/DMyAppVersion=$version" "/DMySourceSha=$env:SOURCE_SHA" "/DReleasePath=$artifact" "/DOutputDir=$output" $iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE." }
+          } else {
+            Write-Output '::warning title=Installer::No telewhite_setup.iss in these sources, the release goes without the installer.'
+          }
+
+          Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -Encoding ascii release\SHA256SUMS.txt
+          Get-Content release\SHA256SUMS.txt
+
+      # Stable when the source commit is already in dev of lucudar/tdesktop,
+      # otherwise a prerelease (the beta channel of the updater). Every build
+      # gets its own tag, the release name ends with the source commit: the
+      # updater of Telewhite reads it from there.
       - name: Publish release.
         if: env.UPLOAD_ARTIFACT == 'true'
-        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Compress-Archive -Path artifact\* -DestinationPath Telewhite-x64.zip -Force
-          $notes = "$env:ARTIFACT_NAME`n`nУстановка и обновление: см. README репозитория."
-          gh release delete latest --repo $env:GITHUB_REPOSITORY --cleanup-tag --yes 2>$null
-          gh release create latest Telewhite-x64.zip --repo $env:GITHUB_REPOSITORY --title "$env:ARTIFACT_NAME" --notes $notes --target $env:GITHUB_SHA --latest
+          $repo = $env:GITHUB_REPOSITORY
+          $full = $env:SOURCE_FULL_SHA
+          $status = gh api "repos/lucudar/tdesktop/compare/$full...dev" --jq .status 2>$null
+          $stable = ($LASTEXITCODE -eq 0) -and (($status -eq 'identical') -or ($status -eq 'ahead'))
+          $version = $env:TELEWHITE_VERSION
+          $tag = "tw-$version-b$env:GITHUB_RUN_NUMBER"
+          $channel = if ($stable) { 'стабильная' } else { 'бета' }
+          $title = if ($stable) { "Telewhite $version $env:SOURCE_SHA" } else { "Telewhite $version beta $env:SOURCE_SHA" }
+          $source = "https://github.com/lucudar/tdesktop/tree/$full"
+          $notes = @(
+            "Telewhite $version, канал: **$channel**. Исходный код: [lucudar/tdesktop@$env:SOURCE_SHA]($source) (``$env:SOURCE_REF``).",
+            '',
+            '**Установка:** скачайте `Telewhite-setup-x64.exe` и запустите. Права администратора не нужны, Telewhite ставится в `%LOCALAPPDATA%\Programs\Telewhite`, чаты и настройки остаются. Или в PowerShell: `irm https://raw.githubusercontent.com/lucudar/telewhite-build/main/install.ps1 | iex`.',
+            '',
+            '**Портативная версия:** `Telewhite-x64.zip` — распакуйте в любую папку, данные хранятся рядом с exe.',
+            '',
+            '**Проверка:** SHA-256 всех файлов — в `SHA256SUMS.txt`. Встроенное обновление Telewhite ставит архив только при совпадении суммы.',
+            '',
+            '**Падения:** `Telewhite-x64-map.zip` — карта компоновщика этой сборки, `python Telegram/build/telewhite_symbolize.py Telewhite.map last_crash.txt` переводит адреса из отчёта в имена функций.',
+            '',
+            "Telewhite — неофициальный клиент Telegram на основе Telegram Desktop, его не выпускает Telegram FZ-LLC. Свободная программа под [GNU GPL v3](https://github.com/lucudar/tdesktop/blob/$full/LICENSE), исходный код этой сборки: $source"
+          ) -join "`n"
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete $tag --repo $repo --cleanup-tag --yes
+          }
+          $files = Get-ChildItem release -File | ForEach-Object { $_.FullName }
+          $flags = @(if ($stable) { '--latest' } else { '--prerelease'; '--latest=false' })
+          gh release create $tag @files --repo $repo --title $title --notes-file release-notes.md --target $env:GITHUB_SHA @flags
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE." }
+          "Релиз: [$title](https://github.com/$repo/releases/tag/$tag), канал: $channel" >> $env:GITHUB_STEP_SUMMARY
+
+          # Only the 10 newest beta builds stay.
+          $old = gh release list --repo $repo --limit 100 --json tagName,isPrerelease,createdAt | ConvertFrom-Json |
+            Where-Object { $_.isPrerelease -and $_.tagName -like 'tw-*' } |
+            Sort-Object createdAt -Descending | Select-Object -Skip 10
+          foreach ($release in $old) {
+            gh release delete $release.tagName --repo $repo --cleanup-tag --yes
+          }
+          $global:LASTEXITCODE = 0
 
       # Keep the out folder after a successful build, and after a failed
       # build without a restored cache: then every object in it was built
