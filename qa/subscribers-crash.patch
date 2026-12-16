@@ -1,0 +1,147 @@
+diff --git a/Telegram/configure.py b/Telegram/configure.py
+index f49eeac..b84dc3a 100644
+--- a/Telegram/configure.py
++++ b/Telegram/configure.py
+@@ -60,6 +60,7 @@ import telewhite_patch_batch72
+ import telewhite_patch_batch73
+ import telewhite_patch_batch74
+ import telewhite_patch_batch75
++import telewhite_patch_batch76
+ import telewhite_build_cache
+ 
+ executePath = os.getcwd()
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_panel_geometry.h b/Telegram/SourceFiles/telewhite/telewhite_panel_geometry.h
+new file mode 100644
+index 0000000..9f02759
+--- /dev/null
++++ b/Telegram/SourceFiles/telewhite/telewhite_panel_geometry.h
+@@ -0,0 +1,30 @@
++/*
++This file is part of Telewhite, a fork of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++#include <algorithm>
++
++namespace Telewhite {
++
++// Extents are physical pixels. PanelAnimation exposes integer logical sizes,
++// so round the corner requirement up before it divides by the pixel ratio.
++[[nodiscard]] constexpr int PanelStartExtent(
++		int configured,
++		int final,
++		int pixelRatio,
++		int firstPair,
++		int secondPair) {
++	if (configured < 0) {
++		return configured; // Size animation disabled for this axis.
++	}
++	const auto corners = std::max(firstPair, secondPair);
++	const auto minimum = ((corners + pixelRatio - 1) / pixelRatio)
++		* pixelRatio;
++	return std::min(final, std::max(configured, minimum));
++}
++
++} // namespace Telewhite
+diff --git a/Telegram/build/telewhite_patch_batch76.py b/Telegram/build/telewhite_patch_batch76.py
+new file mode 100644
+index 0000000..09b9bcf
+--- /dev/null
++++ b/Telegram/build/telewhite_patch_batch76.py
+@@ -0,0 +1,49 @@
++'''
++This file is part of Telewhite, a fork of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++
++Batch 76: a compact context menu must start with enough room for its
++corner masks, including at high pixel ratios.
++'''
++import telewhite_patch
++
++PANEL = 'Telegram/lib_ui/ui/effects/panel_animation.cpp'
++
++telewhite_patch.FEATURES.append({
++    'id': 'panel-animation-safe-start',
++    'title': 'short menus start with room for their corner masks',
++    'pieces': [
++        {
++            'file': PANEL,
++            'find': r'''#include "ui/effects/panel_animation.h"''',
++            'replace': r'''#include "ui/effects/panel_animation.h"
++
++#include "../../../SourceFiles/telewhite/telewhite_panel_geometry.h"''',
++        },
++        {
++            'file': PANEL,
++            'find': r'''void PanelAnimation::start() {
++	Assert(!_finalImage.isNull());
++	RoundShadowAnimation::start''',
++            'replace': r'''void PanelAnimation::start() {
++	Assert(!_finalImage.isNull());
++	// The masks are set after setFinalImage() in PopupMenu.
++	const auto ratio = style::DevicePixelRatio();
++	_startWidth = Telewhite::PanelStartExtent(
++		_startWidth,
++		_finalInnerWidth,
++		ratio,
++		_topLeft.width + _topRight.width,
++		_bottomLeft.width + _bottomRight.width);
++	_startHeight = Telewhite::PanelStartExtent(
++		_startHeight,
++		_finalInnerHeight,
++		ratio,
++		_topLeft.height + _bottomLeft.height,
++		_topRight.height + _bottomRight.height);
++	RoundShadowAnimation::start''',
++        },
++    ],
++})
+diff --git a/Telegram/build/tests/telewhite_panel_geometry_test.cpp b/Telegram/build/tests/telewhite_panel_geometry_test.cpp
+new file mode 100644
+index 0000000..d61fc7a
+--- /dev/null
++++ b/Telegram/build/tests/telewhite_panel_geometry_test.cpp
+@@ -0,0 +1,38 @@
++/*
++This file is part of Telewhite, a fork of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "telewhite/telewhite_panel_geometry.h"
++
++#include <cassert>
++
++int main() {
++	using Telewhite::PanelStartExtent;
++
++	// A one-row menu at 100%: 30% of 36 px is 11 px, but each mask is 14 px.
++	static_assert(PanelStartExtent(11, 36, 1, 28, 28) == 28);
++	// The same geometry at 200%.
++	static_assert(PanelStartExtent(22, 72, 2, 56, 56) == 56);
++	// A fractional logical extent rounds upward before conversion to logical px.
++	static_assert(PanelStartExtent(21, 72, 2, 27, 29) == 30);
++	// A final extent too short for both masks does not animate this axis.
++	static_assert(PanelStartExtent(10, 24, 2, 28, 28) == 24);
++	// An ordinary menu and an axis with size animation disabled are untouched.
++	static_assert(PanelStartExtent(44, 144, 2, 28, 28) == 44);
++	static_assert(PanelStartExtent(-1, 72, 2, 56, 56) == -1);
++	static_assert(PanelStartExtent(10, 72, 2, 0, 0) == 10);
++
++	for (const auto ratio : { 1, 2, 3 }) {
++		for (auto logical = 24; logical <= 200; ++logical) {
++			const auto full = logical * ratio;
++			const auto first = (full * 3 + 5) / 10;
++			const auto corner = 14 * ratio;
++			const auto corrected = PanelStartExtent(
++				first, full, ratio, 2 * corner, 2 * corner);
++			assert(corrected <= full);
++			assert(corrected / ratio * ratio >= corner);
++		}
++	}
++}
