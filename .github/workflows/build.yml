@@ -1,21 +1,17 @@
-name: Build Telewhite.
+name: Telewhite beta for Windows.
+run-name: Telewhite beta • Snow, glass and update channels
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Ветка, тег или коммит lucudar/tdesktop (пусто = из build-ref.txt)"
-        required: false
-        default: ""
   push:
-    branches: [main]
+    branches: ['beta/snow-glass-b81']
     paths:
       - 'build-ref.txt'
       - '.github/workflows/build.yml'
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
 
@@ -24,7 +20,6 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
-      actions: write
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
 
     strategy:
@@ -65,9 +60,8 @@ jobs:
       - name: Pick the source ref.
         shell: bash
         run: |
-          REF="${{ inputs.ref }}"
-          if [ -z "$REF" ]; then REF="$(head -n1 cfg/build-ref.txt | tr -d '\r[:space:]')"; fi
-          if [ -z "$REF" ]; then REF="dev"; fi
+          REF="$(head -n1 cfg/build-ref.txt | tr -d '\r[:space:]')"
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]]
           echo "SOURCE_REF=$REF" >> $GITHUB_ENV
           echo "REPO_NAME=tdesktop" >> $GITHUB_ENV
 
@@ -82,6 +76,7 @@ jobs:
       - name: Source commit.
         shell: bash
         run: |
+          test "$(git -C "$TBUILD/$REPO_NAME" rev-parse HEAD)" = "$SOURCE_REF"
           SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse --short=10 HEAD)
           echo "SOURCE_SHA=$SHA" >> $GITHUB_ENV
           echo "SOURCE_FULL_SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse HEAD)" >> $GITHUB_ENV
@@ -273,7 +268,7 @@ jobs:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
           API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: |
-          ARTIFACT_NAME="Telewhite"
+          ARTIFACT_NAME="Telewhite beta"
 
           ARCH=""
           if [ -n "${{ matrix.arch }}" ]; then
@@ -616,108 +611,56 @@ jobs:
           } | Set-Content -Encoding ascii release\SHA256SUMS.txt
           Get-Content release\SHA256SUMS.txt
 
-      # Stable when the source commit is already in dev of lucudar/tdesktop,
-      # otherwise a prerelease (the beta channel of the updater). Every build
-      # gets its own tag, the release name ends with the source commit: the
-      # updater of Telewhite reads it from there.
-      - name: Publish release.
-        if: env.UPLOAD_ARTIFACT == 'true'
+      - name: Publish beta on GitHub Releases.
+        if: success() && env.UPLOAD_ARTIFACT == 'true' && github.ref == 'refs/heads/beta/snow-glass-b81'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          trap { Write-Output "::error title=Publish release::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $ErrorActionPreference = 'Stop'
           $repo = $env:GITHUB_REPOSITORY
           $full = $env:SOURCE_FULL_SHA
-          $status = gh api "repos/lucudar/tdesktop/compare/$full...dev" --jq .status 2>$null
-          $stable = ($LASTEXITCODE -eq 0) -and (($status -eq 'identical') -or ($status -eq 'ahead'))
           $version = $env:TELEWHITE_VERSION
           $tag = "tw-$version-b$env:GITHUB_RUN_NUMBER"
-          $channel = if ($stable) { 'стабильная' } else { 'бета' }
-          $title = if ($stable) { "Telewhite $version $env:SOURCE_SHA" } else { "Telewhite $version beta $env:SOURCE_SHA" }
+          $title = "Telewhite $version beta $env:SOURCE_SHA"
           $source = "https://github.com/lucudar/tdesktop/tree/$full"
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          $info = Join-Path $src 'Telegram/SourceFiles/telewhite'
+          $number = Get-Content -Raw (Join-Path $info 'telewhite_build_number.h')
+          $commit = Get-Content -Raw (Join-Path $info 'telewhite_build_info.h')
+          if ($full -ne $env:SOURCE_REF -or $version -eq '0.0.0' -or
+              !$number.Contains('TELEWHITE_BUILD_NUMBER "' + $env:GITHUB_RUN_NUMBER + '"') -or
+              !$commit.Contains('TELEWHITE_SOURCE_SHA "' + $env:SOURCE_SHA + '"')) {
+            throw 'The source or build number does not match the update metadata.'
+          }
+          $sums = Get-Content -LiteralPath 'release/SHA256SUMS.txt'
+          foreach ($name in 'Telewhite-x64.zip', 'Telewhite-setup-x64.exe') {
+            $hash = (Get-FileHash -LiteralPath "release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ("$hash  $name" -notin $sums) { throw "Missing or invalid checksum for $name" }
+          }
           $notes = @(
-            "Telewhite $version, канал: **$channel**. Исходный код: [lucudar/tdesktop@$env:SOURCE_SHA]($source) (``$env:SOURCE_REF``).",
+            "Тестовая сборка Telewhite b$env:GITHUB_RUN_NUMBER для Windows x64.",
             '',
-            '**Установка:** скачайте `Telewhite-setup-x64.exe` и запустите. Права администратора не нужны, Telewhite ставится в `%LOCALAPPDATA%\Programs\Telewhite`, чаты и настройки остаются. Или в PowerShell: `irm https://raw.githubusercontent.com/lucudar/telewhite-build/main/install.ps1 | iex`.',
+            '- Снежинки в шапке меню двигаются плавнее при масштабе 100%.',
+            '- Ускорена отрисовка фона профиля. Исправлено обновление стекла при смене масштаба и окон.',
+            '- В настройках отображается номер сборки. При смене канала клиент сбрасывает загрузку предыдущей версии.',
             '',
-            '**Портативная версия:** `Telewhite-x64.zip` — распакуйте в любую папку, данные хранятся рядом с exe.',
+            '**Как обновиться**',
+            'Откройте Настройки → Telewhite, включите «Бета-сборки» и нажмите «Обновления Telewhite». После проверки загрузки подтвердите перезапуск. Без беты остаётся стабильный канал.',
             '',
-            '**Проверка:** SHA-256 всех файлов — в `SHA256SUMS.txt`. Встроенное обновление Telewhite ставит архив только при совпадении суммы.',
+            'Для первой установки доступен Telewhite-setup-x64.exe, для портативной версии — Telewhite-x64.zip. Контрольные суммы находятся в SHA256SUMS.txt.',
             '',
-            '**Падения:** `Telewhite-x64-map.zip` — карта компоновщика этой сборки, `python Telegram/build/telewhite_symbolize.py Telewhite.map last_crash.txt` переводит адреса из отчёта в имена функций.',
-            '',
-            "Telewhite — неофициальный клиент Telegram на основе Telegram Desktop, его не выпускает Telegram FZ-LLC. Свободная программа под [GNU GPL v3](https://github.com/lucudar/tdesktop/blob/$full/LICENSE), исходный код этой сборки: $source"
+            "Исходный код [lucudar/tdesktop@$env:SOURCE_SHA]($source). Telewhite — неофициальный клиент Telegram. [Лицензия GPL v3](https://github.com/lucudar/tdesktop/blob/$full/LICENSE)."
           ) -join "`n"
           Set-Content -Path release-notes.md -Value $notes -Encoding utf8
-
-          gh release view $tag --repo $repo *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release delete $tag --repo $repo --cleanup-tag --yes
-          }
           $files = Get-ChildItem release -File | ForEach-Object { $_.FullName }
-          $flags = @(if ($stable) { '--latest' } else { '--prerelease'; '--latest=false' })
-          gh release create $tag @files --repo $repo --title $title --notes-file release-notes.md --target $env:GITHUB_SHA @flags
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE." }
-          "Релиз: [$title](https://github.com/$repo/releases/tag/$tag), канал: $channel" >> $env:GITHUB_STEP_SUMMARY
-
-          # Only the 10 newest beta builds stay.
-          $old = gh release list --repo $repo --limit 100 --json tagName,isPrerelease,createdAt | ConvertFrom-Json |
-            Where-Object { $_.isPrerelease -and $_.tagName -like 'tw-*' } |
-            Sort-Object createdAt -Descending | Select-Object -Skip 10
-          foreach ($release in $old) {
-            gh release delete $release.tagName --repo $repo --cleanup-tag --yes
+          gh release create $tag @files --repo $repo --title $title --notes-file release-notes.md --target $env:GITHUB_SHA --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to create beta release.' }
+          $result = gh release view $tag --repo $repo --json isPrerelease,isDraft,name,assets,url | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$result.isPrerelease -or $result.isDraft -or $result.name -ne $title) {
+            throw 'Unexpected release metadata.'
           }
-          $global:LASTEXITCODE = 0
-
-      # Keep the out folder after a successful build, and after a failed
-      # build without a restored cache: then every object in it was built
-      # from these sources, so the next run compiles only what is left.
-      - name: Build cache size.
-        id: out-size
-        if: (success() || failure()) && env.ONLY_CACHE == 'false' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.cache-build.outputs.cache-matched-key == ''))
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:TBUILD "$env:REPO_NAME\out"
-          $size = (Get-ChildItem $out -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1GB
-          $line = 'Build folder: {0:N1} GB' -f $size
-          Write-Output "::notice title=Build cache::$line"
-          $line >> $env:GITHUB_STEP_SUMMARY
-          # 19 GB on disk took 1.6 GB in the cache (run 41850726014).
-          "big=$([int]($size -gt 30))" >> $env:GITHUB_OUTPUT
-
-      # Drop the previous build cache first: the 10 GB cache limit evicts the
-      # least recently used entries, and those may be the library caches.
-      - name: Drop the previous build cache.
-        if: (success() || failure()) && steps.build.outcome == 'success' && steps.cache-build.outputs.cache-matched-key != '' && steps.cache-build.outputs.cache-matched-key != steps.cache-build.outputs.cache-primary-key
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh cache delete "${{ steps.cache-build.outputs.cache-matched-key }}" --repo "$GITHUB_REPOSITORY" || echo "Could not delete the previous build cache."
-
-      - name: Remember sources for the build cache.
-        id: sources
-        if: (success() || failure()) && env.ONLY_CACHE == 'false' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.cache-build.outputs.cache-matched-key == '')) && steps.out-size.outputs.big == '0'
-        shell: python
-        run: |
-          import os, subprocess
-          root = os.path.join(os.environ['TBUILD'], os.environ['REPO_NAME'])
-          listing = subprocess.run(
-              ['git', '-C', root, 'ls-files', '-s', '-z', '--recurse-submodules'],
-              capture_output=True, check=True).stdout.decode('utf-8')
-          count = 0
-          with open(os.path.join(root, 'out', 'telewhite-sources.txt'), 'w', encoding='utf-8', newline='\n') as f:
-              for entry in listing.split('\0'):
-                  if not entry:
-                      continue
-                  meta, _, path = entry.partition('\t')
-                  f.write(meta.split(' ')[1] + ' ' + path + '\n')
-                  count += 1
-          print(f'Remembered {count} sources.')
-
-      - name: Save build cache.
-        if: (success() || failure()) && steps.sources.outcome == 'success'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
-          key: ${{ steps.cache-build.outputs.cache-primary-key }}
+          foreach ($file in $files) {
+            if ((Split-Path $file -Leaf) -notin $result.assets.name) { throw "Missing asset $file" }
+          }
+          "[$title]($($result.url))" >> $env:GITHUB_STEP_SUMMARY
