@@ -1,0 +1,1951 @@
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_glass.h b/Telegram/SourceFiles/telewhite/telewhite_glass.h
+index ed0bda4..44852f4 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_glass.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_glass.h
+@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/style/style_core_scale.h"
+ 
+ #include <QtCore/QCoreApplication>
++#include <QtCore/QPointer>
++#include <QtCore/QTimer>
+ #include <QtGui/QImage>
+ #include <QtGui/QLinearGradient>
+ #include <QtGui/QPainterPath>
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_glass_backdrop.h b/Telegram/SourceFiles/telewhite/telewhite_glass_backdrop.h
+index 4c28ebf..91d318d 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_glass_backdrop.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_glass_backdrop.h
+@@ -67,8 +67,8 @@ struct GlassSource {
+ // The fill size must be the same as the section uses itself,
+ // otherwise the background cache of the theme is rebuilt all the time.
+ [[nodiscard]] inline std::optional<GlassSource> ResolveGlassSource(
+-		not_null<QWidget*> widget) {
+-	const auto section = GlassSection(widget);
++		not_null<QWidget*> widget,
++		Window::AbstractSectionWidget *section) {
+ 	if (!section) {
+ 		return std::nullopt;
+ 	}
+@@ -115,6 +115,11 @@ struct GlassSource {
+ 	};
+ }
+ 
++[[nodiscard]] inline std::optional<GlassSource> ResolveGlassSource(
++		not_null<QWidget*> widget) {
++	return ResolveGlassSource(widget, GlassSection(widget));
++}
++
+ // The wallpaper as is, for the areas that continue the chat background.
+ inline void PaintGlassWallpaper(
+ 		QPainter &p,
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_liquid_fast.h b/Telegram/SourceFiles/telewhite/telewhite_liquid_fast.h
+index 72d52d9..7e502ac 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_liquid_fast.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_liquid_fast.h
+@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "telewhite_liquid.h"
+ 
+ #include <QtCore/QElapsedTimer>
++#include <QtCore/QSemaphore>
++#include <QtCore/QThreadPool>
+ 
+ #include <array>
+ 
+@@ -246,6 +248,9 @@ struct LiquidForm {
+ 		return QImage();
+ 	}
+ 	auto result = QImage(size, QImage::Format_ARGB32_Premultiplied);
++	if (result.isNull()) {
++		return QImage();
++	}
+ 	result.setDevicePixelRatio(ratio);
+ 	result.fill(Qt::transparent);
+ 
+@@ -683,6 +688,38 @@ inline bool LiquidFastIsland(
+ 	return result;
+ }
+ 
++[[nodiscard]] inline QThreadPool &LiquidWorkers() {
++	static auto pool = QThreadPool();
++	return pool;
++}
++
++template <typename Callback>
++inline void LiquidRows(int height, bool parallel, Callback rows) {
++	const auto count = parallel
++		? std::clamp(LiquidWorkers().maxThreadCount(), 1, 4)
++		: 1;
++	if (count == 1) {
++		rows(0, height);
++		return;
++	}
++	auto done = QSemaphore();
++	auto pending = 0;
++	for (auto i = 1; i < count; ++i) {
++		const auto from = int(qint64(height) * i / count);
++		const auto till = int(qint64(height) * (i + 1) / count);
++		if (LiquidWorkers().tryStart([=, &done] {
++			rows(from, till);
++			done.release();
++		})) {
++			++pending;
++		} else {
++			rows(from, till);
++		}
++	}
++	rows(0, height / count);
++	done.acquire(pending);
++}
++
+ // A copy of an opaque picture of 32 bits stretched to the size, between
+ // the pixels. QImage::scaled() does the same several times slower, and
+ // a frost of a window is stretched on every show of a layer.
+@@ -699,6 +736,11 @@ inline bool LiquidFastIsland(
+ 		return QImage();
+ 	}
+ 	auto result = QImage(size, QImage::Format_ARGB32_Premultiplied);
++	if (result.isNull()) {
++		return QImage();
++	}
++	const auto bits = result.bits();
++	const auto stride = result.bytesPerLine();
+ 	auto indexes = std::vector<int>(size_t(width));
+ 	auto weights = std::vector<quint32>(size_t(width));
+ 	const auto kx = double(sourceWidth) / width;
+@@ -723,32 +765,35 @@ inline bool LiquidFastIsland(
+ 			+ 0x00800080U) & 0xFF00FF00U;
+ 		return low | high;
+ 	};
+-	auto between = std::vector<quint32>(size_t(sourceWidth) + 1);
+-	const auto data = between.data();
+ 	const auto taps = indexes.data();
+ 	const auto parts = weights.data();
+-	for (auto y = 0; y != height; ++y) {
+-		const auto sy = std::clamp(
+-			(y + 0.5) * ky - 0.5,
+-			0.,
+-			sourceHeight - 1.);
+-		const auto y0 = int(sy);
+-		const auto y1 = std::min(y0 + 1, sourceHeight - 1);
+-		const auto weight = quint32((sy - y0) * 256. + 0.5);
+-		const auto top = reinterpret_cast<const quint32*>(
+-			image.constScanLine(y0));
+-		const auto bottom = reinterpret_cast<const quint32*>(
+-			image.constScanLine(y1));
+-		for (auto i = 0; i != sourceWidth; ++i) {
+-			data[i] = mix(top[i], bottom[i], weight) | 0xFF000000U;
+-		}
+-		data[sourceWidth] = data[sourceWidth - 1];
+-		const auto row = reinterpret_cast<quint32*>(result.scanLine(y));
+-		for (auto x = 0; x != width; ++x) {
+-			const auto index = taps[x];
+-			row[x] = mix(data[index], data[index + 1], parts[x]);
++	const auto parallel = (qint64(width) * height >= 400000) && (height >= 64);
++	LiquidRows(height, parallel, [&](int from, int till) {
++		auto between = std::vector<quint32>(size_t(sourceWidth) + 1);
++		const auto data = between.data();
++		for (auto y = from; y != till; ++y) {
++			const auto sy = std::clamp(
++				(y + 0.5) * ky - 0.5,
++				0.,
++				sourceHeight - 1.);
++			const auto y0 = int(sy);
++			const auto y1 = std::min(y0 + 1, sourceHeight - 1);
++			const auto weight = quint32((sy - y0) * 256. + 0.5);
++			const auto top = reinterpret_cast<const quint32*>(
++				image.constScanLine(y0));
++			const auto bottom = reinterpret_cast<const quint32*>(
++				image.constScanLine(y1));
++			for (auto i = 0; i != sourceWidth; ++i) {
++				data[i] = mix(top[i], bottom[i], weight) | 0xFF000000U;
++			}
++			data[sourceWidth] = data[sourceWidth - 1];
++			const auto row = reinterpret_cast<quint32*>(bits + y * stride);
++			for (auto x = 0; x != width; ++x) {
++				const auto index = taps[x];
++				row[x] = mix(data[index], data[index + 1], parts[x]);
++			}
+ 		}
+-	}
++	});
+ 	return result;
+ }
+ 
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_live.h b/Telegram/SourceFiles/telewhite/telewhite_live.h
+index eeceebb..328f455 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_live.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_live.h
+@@ -450,6 +450,50 @@ struct LiveTarget {
+ 		&& QRegion(rect).subtracted(clip).isEmpty();
+ }
+ 
++template <int Block>
++inline void ReduceGlassBlocks(
++		const QImage &image,
++		QRect rect,
++		QImage &result) {
++	static_assert(Block == 4 || Block == 8);
++	const auto stride = image.bytesPerLine();
++	const auto first = image.constScanLine(rect.y()) + rect.x() * 4;
++	const auto full = rect.width() / Block;
++	for (auto y = 0; y != result.height(); ++y) {
++		const auto rows = std::min(Block, rect.height() - y * Block);
++		const auto start = first + y * Block * stride;
++		const auto to = reinterpret_cast<quint32*>(result.scanLine(y));
++		const auto average = [&](int x, int w, int h) {
++			const auto count = quint32(w * h);
++			// Up to 64 samples fit in each half of a red/blue sum.
++			auto rb = quint32(count / 2) * 0x00010001U;
++			auto g = quint32(count / 2);
++			for (auto j = 0; j != h; ++j) {
++				const auto line = reinterpret_cast<const quint32*>(
++					start + j * stride) + x * Block;
++				for (auto i = 0; i != w; ++i) {
++					rb += line[i] & 0x00FF00FFU;
++					g += (line[i] >> 8) & 0xFFU;
++				}
++			}
++			return 0xFF000000U
++				| (((rb >> 16) / count) << 16)
++				| ((g / count) << 8)
++				| ((rb & 0xFFFFU) / count);
++		};
++		auto x = 0;
++		if (rows == Block) {
++			for (; x != full; ++x) {
++				to[x] = average(x, Block, Block);
++			}
++		}
++		for (; x != result.width(); ++x) {
++			const auto cols = std::min(Block, rect.width() - x * Block);
++			to[x] = average(x, cols, rows);
++		}
++	}
++}
++
+ // A reduced opaque copy of a rect of the picture: a pixel is the mean
+ // of a block of the pixels, the rect lies inside of the picture.
+ [[nodiscard]] inline QImage LiveReduce(
+@@ -462,12 +506,19 @@ struct LiveTarget {
+ 		|| !image.rect().contains(rect)) {
+ 		return QImage();
+ 	}
+-	const auto width = (rect.width() + block - 1) / block;
+-	const auto height = (rect.height() + block - 1) / block;
++	const auto width = (rect.width() - 1) / block + 1;
++	const auto height = (rect.height() - 1) / block + 1;
+ 	auto result = QImage(width, height, QImage::Format_ARGB32_Premultiplied);
+ 	if (result.isNull()) {
+ 		return QImage();
+ 	}
++	if (block == 4) {
++		ReduceGlassBlocks<4>(image, rect, result);
++		return result;
++	} else if (block == 8) {
++		ReduceGlassBlocks<8>(image, rect, result);
++		return result;
++	}
+ 	static auto sums = std::vector<quint32>();
+ 	sums.resize(size_t(width) * 3);
+ 	for (auto y = 0; y != height; ++y) {
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_sheet.h b/Telegram/SourceFiles/telewhite/telewhite_sheet.h
+index 127d53f..c29437b 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_sheet.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_sheet.h
+@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #pragma once
+ 
+ #include "telewhite_liquid.h"
++#include "telewhite_liquid_fast.h"
++#include "telewhite_live.h"
+ 
+ #include <QtCore/QCoreApplication>
+ #include <QtCore/QVariant>
+@@ -82,9 +84,11 @@ inline void GlassSheetCount(int delta) {
+ 	const auto width = size.width();
+ 	const auto height = size.height();
+ 	auto result = QImage(size, QImage::Format_ARGB32_Premultiplied);
+-	if (image.isNull() || width <= 0 || height <= 0) {
+-		return result;
++	if (image.isNull() || result.isNull() || image.depth() != 32) {
++		return QImage();
+ 	}
++	const auto bits = result.bits();
++	const auto stride = result.bytesPerLine();
+ 	const auto taps = 4;
+ 	const auto kx = double(image.width()) / (width * taps);
+ 	const auto ky = double(image.height()) / (height * taps);
+@@ -94,35 +98,35 @@ inline void GlassSheetCount(int delta) {
+ 			int((i + 0.5) * kx),
+ 			image.width() - 1);
+ 	}
+-	for (auto y = 0; y != height; ++y) {
+-		const quint32 *lines[4] = { nullptr, nullptr, nullptr, nullptr };
+-		for (auto j = 0; j != taps; ++j) {
+-			const auto from = std::min(
+-				int((y * taps + j + 0.5) * ky),
+-				image.height() - 1);
+-			lines[j] = reinterpret_cast<const quint32*>(
+-				image.constScanLine(from));
+-		}
+-		const auto row = reinterpret_cast<quint32*>(result.scanLine(y));
+-		for (auto x = 0; x != width; ++x) {
+-			const auto column = columns.data() + (x * taps);
+-			auto red = quint32(0);
+-			auto green = quint32(0);
+-			auto blue = quint32(0);
++	const auto parallel = (qint64(width) * height >= 8000) && (height >= 16);
++	LiquidRows(height, parallel, [&](int from, int till) {
++		for (auto y = from; y != till; ++y) {
++			const quint32 *lines[4] = { nullptr, nullptr, nullptr, nullptr };
+ 			for (auto j = 0; j != taps; ++j) {
+-				for (auto i = 0; i != taps; ++i) {
+-					const auto value = lines[j][column[i]];
+-					red += (value >> 16) & 0xFFU;
+-					green += (value >> 8) & 0xFFU;
+-					blue += value & 0xFFU;
++				const auto sampleY = std::min(
++					int((y * taps + j + 0.5) * ky),
++					image.height() - 1);
++				lines[j] = reinterpret_cast<const quint32*>(
++					image.constScanLine(sampleY));
++			}
++			const auto row = reinterpret_cast<quint32*>(bits + y * stride);
++			for (auto x = 0; x != width; ++x) {
++				const auto column = columns.data() + (x * taps);
++				auto redBlue = quint32(0);
++				auto green = quint32(0);
++				for (auto j = 0; j != taps; ++j) {
++					for (auto i = 0; i != taps; ++i) {
++						const auto value = lines[j][column[i]];
++						redBlue += value & 0x00FF00FFU;
++						green += value & 0x0000FF00U;
++					}
+ 				}
++				row[x] = 0xFF000000U
++					| ((redBlue >> 4) & 0x00FF00FFU)
++					| ((green >> 4) & 0x0000FF00U);
+ 			}
+-			row[x] = 0xFF000000U
+-				| ((red / 16U) << 16)
+-				| ((green / 16U) << 8)
+-				| (blue / 16U);
+ 		}
+-	}
++	});
+ 	return result;
+ }
+ 
+@@ -168,56 +172,95 @@ inline void GlassSheetCount(int delta) {
+ 		double radius,
+ 		QColor body,
+ 		bool dark,
+-		double line) {
++		double line,
++		double tint,
++		double shine,
++		int blurRadius) {
++	if (geometry.isEmpty() || ratio <= 0.) {
++		return QImage();
++	}
+ 	const auto size = QSize(
+ 		int(std::ceil(geometry.width() * ratio)),
+ 		int(std::ceil(geometry.height() * ratio)));
+-	if (size.isEmpty()) {
++	const auto frosted = !frost.isNull() && !window.isEmpty();
++	const auto started = PerfNow();
++	auto backdrop = LiquidBackdrop();
++	const auto small = frosted
++		? QSize((geometry.width() - 1) / 4 + 1, (geometry.height() - 1) / 4 + 1)
++		: QSize(1, 1);
++	auto &back = backdrop.image;
++	back = QImage(small, QImage::Format_ARGB32_Premultiplied);
++	if (back.isNull()) {
+ 		return QImage();
+ 	}
+-	auto back = QImage(size, QImage::Format_ARGB32_Premultiplied);
+-	back.setDevicePixelRatio(ratio);
+ 	back.fill(QColor(body.red(), body.green(), body.blue()));
+-	const auto frosted = !frost.isNull() && !window.isEmpty();
+ 	if (frosted) {
+ 		const auto kx = double(frost.width()) / window.width();
+ 		const auto ky = double(frost.height()) / window.height();
+ 		auto p = QPainter(&back);
+ 		p.setRenderHint(QPainter::SmoothPixmapTransform);
+ 		p.drawImage(
+-			QRectF(0., 0., geometry.width(), geometry.height()),
++			QRectF(back.rect()),
+ 			frost,
+ 			QRectF(
+ 				geometry.x() * kx,
+ 				geometry.y() * ky,
+ 				geometry.width() * kx,
+ 				geometry.height() * ky));
++		p.end();
++		LiquidBoxBlur(back, std::clamp((blurRadius - 2) / 2, 0, 7), 1);
++		if (dark) {
++			for (auto y = 0; y != back.height(); ++y) {
++				const auto row = reinterpret_cast<QRgb*>(back.scanLine(y));
++				for (auto x = 0; x != back.width(); ++x) {
++					const auto pixel = row[x];
++					const auto level = qGray(pixel);
++					if (level > 144) {
++						row[x] = qRgb(
++							qRed(pixel) * 144 / level,
++							qGreen(pixel) * 144 / level,
++							qBlue(pixel) * 144 / level);
++					}
++				}
++			}
++		}
+ 	}
++	backdrop.kx = double(small.width()) / size.width();
++	backdrop.ky = double(small.height()) / size.height();
++	backdrop.ox = (backdrop.kx - 1.) / 2.;
++	backdrop.oy = (backdrop.ky - 1.) / 2.;
+ 	auto look = LiquidLook();
+ 	look.dark = dark;
+-	look.tint = frosted ? (dark ? 0.62 : 0.76) : 1.;
+-	look.saturation = 1.3;
+-	const auto island = QRectF(
+-		0.,
+-		0.,
+-		geometry.width(),
+-		geometry.height());
+-	auto result = LiquidBody(
+-		back,
+-		back,
++	look.tint = frosted
++		? std::clamp(tint + (dark ? -0.10 : 0.04), dark ? 0.44 : 0.6, 0.96)
++		: 1.;
++	look.shine = std::clamp(shine, 0., 2.);
++	look.saturation = 1.32;
++	const auto island = QRectF(QPointF(), QSizeF(geometry.size()));
++	auto result = LiquidFastBody(
++		backdrop,
++		size,
++		ratio,
+ 		island,
+ 		radius,
+ 		LiquidBodyColor(body, dark),
+ 		look,
+ 		line);
+-	if (result.isNull()) {
+-		return back;
+-	}
+-	{
+-		// The painter is gone before the image is returned.
++	if (!result.isNull()) {
+ 		auto p = QPainter(&result);
++		if (look.shine > 0.) {
++			const auto reach = std::min(island.width(), island.height());
++			auto light = QLinearGradient(0., 0., reach * 0.7, reach * 0.55);
++			const auto alpha = int((dark ? 18 : 46) * look.shine);
++			light.setColorAt(0., QColor(255, 255, 255, alpha));
++			light.setColorAt(1., QColor(255, 255, 255, 0));
++			p.setCompositionMode(QPainter::CompositionMode_SourceAtop);
++			p.fillRect(QRectF(0., 0., island.width(), reach * 1.45), light);
++			p.setCompositionMode(QPainter::CompositionMode_SourceOver);
++		}
+ 		LiquidRim(p, island, radius, look, line);
+ 	}
++	PerfAdd("sheet", PerfNow() - started);
+ 	return result;
+ }
+ 
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_snow_layer.h b/Telegram/SourceFiles/telewhite/telewhite_snow_layer.h
+index 48bc367..927225c 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_snow_layer.h
++++ b/Telegram/SourceFiles/telewhite/telewhite_snow_layer.h
+@@ -87,7 +87,8 @@ public:
+ 		}
+ 		_wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+ 		_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+-		if (!_wake || !_done) {
++		_visible = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++		if (!_wake || !_done || !_visible) {
+ 			closeAll();
+ 			return false;
+ 		}
+@@ -158,10 +159,15 @@ public:
+ 		if (!_window) {
+ 			return;
+ 		}
+-		const auto now = (IsWindowVisible(_window) != FALSE);
+-		if (now != shown) {
++		if (!shown) {
++			ResetEvent(_visible);
++		}
++		if ((IsWindowVisible(_window) != FALSE) != shown) {
+ 			ShowWindow(_window, shown ? SW_SHOWNOACTIVATE : SW_HIDE);
+ 		}
++		if (shown) {
++			SetEvent(_visible);
++		}
+ 	}
+ 
+ 	// density, speed: 0 .. 3; color: 0xRRGGBB; unit: device pixels in
+@@ -201,6 +207,10 @@ private:
+ 			CloseHandle(_wake);
+ 			_wake = nullptr;
+ 		}
++		if (_visible) {
++			CloseHandle(_visible);
++			_visible = nullptr;
++		}
+ 		if (_done) {
+ 			CloseHandle(_done);
+ 			_done = nullptr;
+@@ -260,7 +270,8 @@ private:
+ 			int height,
+ 			bool anywhere) {
+ 		auto value = std::uniform_real_distribution<double>(0., 1.);
+-		flake.radius = (1.2 + value(random) * 2.3) * unit;
++		const auto depth = value(random);
++		flake.radius = (1.2 + depth * depth * 2.3) * unit;
+ 		flake.x = value(random) * width;
+ 		flake.y = anywhere
+ 			? (value(random) * height)
+@@ -270,7 +281,7 @@ private:
+ 			* (flake.radius / unit);
+ 		flake.sway = (6. + value(random) * 18.) * unit;
+ 		flake.phase = value(random) * 6.2831853;
+-		flake.opacity = 0.45 + value(random) * 0.5;
++		flake.opacity = 0.28 + depth * 0.32 + value(random) * 0.2;
+ 	}
+ 
+ 	[[nodiscard]] static RECT Draw(
+@@ -279,7 +290,10 @@ private:
+ 			std::uint32_t color) {
+ 		const auto cx = flake.x + std::sin(flake.phase) * flake.sway;
+ 		const auto cy = flake.y;
+-		const auto reach = flake.radius + 1.5;
++		const auto reach = flake.radius + 0.5;
++		const auto inner = (std::max)(flake.radius - 0.5, 0.);
++		const auto opacity = flake.opacity * 255.;
++		const auto solid = int(opacity + 0.5);
+ 		const auto left = (std::max)(int(std::floor(cx - reach)), 0);
+ 		const auto top = (std::max)(int(std::floor(cy - reach)), 0);
+ 		const auto right = (std::min)(
+@@ -305,17 +319,22 @@ private:
+ 			const auto dy = (y + 0.5) - cy;
+ 			for (auto x = left; x <= right; ++x) {
+ 				const auto dx = (x + 0.5) - cx;
+-				const auto distance = std::sqrt(dx * dx + dy * dy);
+-				const auto cover = std::clamp(
+-					flake.radius + 0.5 - distance,
+-					0.,
+-					1.) * flake.opacity;
+-				const auto alpha = int(cover * 255. + 0.5);
++				const auto squared = dx * dx + dy * dy;
++				if (squared >= reach * reach) {
++					continue;
++				}
++				const auto alpha = (squared <= inner * inner)
++					? solid
++					: int((reach - std::sqrt(squared)) * opacity + 0.5);
+ 				if (alpha <= 0) {
+ 					continue;
+ 				}
+-				const auto rest = 255 - alpha;
+ 				const auto now = line[x];
++				if (!now && color == 0xFFFFFFU) {
++					line[x] = std::uint32_t(alpha) * 0x01010101U;
++					continue;
++				}
++				const auto rest = 255 - alpha;
+ 				const auto a = alpha + int((now >> 24) & 0xFFU) * rest / 255;
+ 				const auto r = red * alpha / 255
+ 					+ int((now >> 16) & 0xFFU) * rest / 255;
+@@ -427,7 +446,16 @@ private:
+ 		auto measured = -10000.;
+ 		auto last = now();
+ 		auto next = last;
++		auto scale = 0.;
++		const HANDLE ready[] = { _wake, _visible };
+ 		while (!pause(timer, next - now())) {
++			if (WaitForSingleObject(_visible, 0) == WAIT_TIMEOUT) {
++				if (WaitForMultipleObjects(2, ready, FALSE, INFINITE)
++					!= (WAIT_OBJECT_0 + 1)) {
++					break;
++				}
++				last = next = now();
++			}
+ 			const auto started = now();
+ 			if (started - measured > 2000.) {
+ 				measured = started;
+@@ -458,6 +486,10 @@ private:
+ 				}
+ 			}
+ 			const auto unit = _unit.load() / 1000.;
++			if (scale != unit) {
++				scale = unit;
++				flakes.clear();
++			}
+ 			const auto density = std::clamp(_density.load(), 0, 3);
+ 			const auto speed = kSpeeds[std::clamp(_speed.load(), 0, 3)];
+ 			const auto color = _color.load();
+@@ -535,6 +567,7 @@ private:
+ 	HWND _owner = nullptr;
+ 	HANDLE _wake = nullptr;
+ 	HANDLE _done = nullptr;
++	HANDLE _visible = nullptr;
+ 	std::thread _thread;
+ 	std::atomic<int> _density = 1;
+ 	std::atomic<int> _speed = 1;
+diff --git a/Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp b/Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp
+index 77a55fb..365fea5 100644
+--- a/Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp
++++ b/Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp
+@@ -6,7 +6,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "telewhite/telewhite_snowfall.h"
+ 
+-#include "base/random.h"
+ #include "base/timer.h"
+ #include "dialogs/dialogs_widget.h"
+ #include "telewhite/telewhite_glass_backdrop.h"
+@@ -23,6 +22,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "styles/palette.h"
+ 
+ #include <QtCore/QCoreApplication>
++#include <QtCore/QRandomGenerator>
+ #include <QtCore/QPointer>
+ #include <QtGui/QtEvents>
+ 
+@@ -49,7 +49,7 @@ constexpr auto kComposeRadius = 21;
+ constexpr auto kComposeMinHeight = 24;
+ 
+ [[nodiscard]] double RandomUnit() {
+-	return base::RandomValue<uint32>() / double(0xFFFFFFFFU);
++	return QRandomGenerator::global()->generateDouble();
+ }
+ 
+ [[nodiscard]] int OptionIndex(Option option) {
+@@ -175,6 +175,8 @@ public:
+ 
+ protected:
+ 	void paintEvent(QPaintEvent *e) override;
++	void showEvent(QShowEvent *e) override;
++	void hideEvent(QHideEvent *e) override;
+ 
+ private:
+ 	struct Flake {
+@@ -313,6 +315,19 @@ SnowOverlay::SnowOverlay(
+ 	}, lifetime());
+ }
+ 
++void SnowOverlay::showEvent(QShowEvent *e) {
++	RpWidget::showEvent(e);
++	if (_active) {
++		_last = crl::now();
++		_timer.callEach(kFrameDelay);
++	}
++}
++
++void SnowOverlay::hideEvent(QHideEvent *e) {
++	_timer.cancel();
++	RpWidget::hideEvent(e);
++}
++
+ void SnowOverlay::setActive(bool active) {
+ 	if (_active == active) {
+ 		return;
+@@ -322,8 +337,6 @@ void SnowOverlay::setActive(bool active) {
+ 		refill();
+ 		show();
+ 		raise();
+-		_last = crl::now();
+-		_timer.callEach(kFrameDelay);
+ 	} else {
+ 		_timer.cancel();
+ 		_flakes.clear();
+@@ -351,7 +364,8 @@ void SnowOverlay::refill() {
+ 
+ void SnowOverlay::respawn(Flake &flake, bool anywhere) {
+ 	const auto unit = style::Scale() / 100.;
+-	flake.radius = (1.2 + RandomUnit() * 2.3) * unit;
++	const auto depth = RandomUnit();
++	flake.radius = (1.2 + depth * depth * 2.3) * unit;
+ 	flake.x = RandomUnit() * width();
+ 	flake.y = anywhere
+ 		? (RandomUnit() * height())
+@@ -359,7 +373,7 @@ void SnowOverlay::respawn(Flake &flake, bool anywhere) {
+ 	flake.speed = (18. + RandomUnit() * 38.) * unit * (flake.radius / unit);
+ 	flake.sway = (6. + RandomUnit() * 18.) * unit;
+ 	flake.phase = RandomUnit() * 6.2831853;
+-	flake.opacity = 0.45 + RandomUnit() * 0.5;
++	flake.opacity = 0.28 + depth * 0.32 + RandomUnit() * 0.2;
+ }
+ 
+ QRect SnowOverlay::flakeRect(const Flake &flake) const {
+diff --git a/Telegram/SourceFiles/ui/effects/snowflakes.cpp b/Telegram/SourceFiles/ui/effects/snowflakes.cpp
+index 504c912..9dc7482 100644
+--- a/Telegram/SourceFiles/ui/effects/snowflakes.cpp
++++ b/Telegram/SourceFiles/ui/effects/snowflakes.cpp
+@@ -7,210 +7,125 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "ui/effects/snowflakes.h"
+ 
+-#include "base/random.h"
+-#include "ui/effects/animation_value_f.h"
+-#include "ui/painter.h"
++#include "ui/style/style_core_scale.h"
+ 
+-#include <QtCore/QtMath>
++#include <QtCore/QRandomGenerator>
++#include <QtGui/QPainter>
++
++#include <algorithm>
++#include <cmath>
+ 
+ namespace Ui {
+ namespace {
+ 
+-[[nodiscard]] QImage PrepareSnowflake(QBrush brush) {
+-	constexpr auto kPenWidth = 1.;
+-	constexpr auto kTailCount = 6;
+-	constexpr auto kAngle = (-M_PI / 2.);
+-	constexpr auto kTailSize = 6.;
+-	constexpr auto kSubtailPositionRatio = 2 / 3.;
+-	constexpr auto kSubtailSize = kTailSize / 3;
+-	constexpr auto kSubtailAngle1 = -M_PI / 6.;
+-	constexpr auto kSubtailAngle2 = -M_PI - kSubtailAngle1;
+-	constexpr auto kSpriteSize = (kTailSize + kPenWidth / 2.) * 2;
+-
+-	const auto x = float64(style::ConvertScaleExact(kSpriteSize / 2.));
+-	const auto y = float64(style::ConvertScaleExact(kSpriteSize / 2.));
+-	const auto tailSize = style::ConvertScaleExact(kTailSize);
+-	const auto subtailSize = style::ConvertScaleExact(kSubtailSize);
+-	const auto endTail = QPointF(
+-		std::cos(kAngle) * tailSize,
+-		std::sin(kAngle) * tailSize);
+-	const auto startSubtail = endTail * kSubtailPositionRatio;
+-	const auto endSubtail1 = startSubtail + QPointF(
+-		subtailSize * std::cos(kSubtailAngle1),
+-		subtailSize * std::sin(kSubtailAngle1));
+-	const auto endSubtail2 = startSubtail + QPointF(
+-		subtailSize * std::cos(kSubtailAngle2),
+-		subtailSize * std::sin(kSubtailAngle2));
+-
+-	const auto pen = QPen(
+-		std::move(brush),
+-		style::ConvertScaleExact(kPenWidth),
+-		Qt::SolidLine,
+-		Qt::RoundCap,
+-		Qt::RoundJoin);
+-
+-	const auto s = style::ConvertScaleExact(kSpriteSize)
+-		* style::DevicePixelRatio();
+-	auto result = QImage(QSize(s, s), QImage::Format_ARGB32_Premultiplied);
+-	result.setDevicePixelRatio(style::DevicePixelRatio());
+-	result.fill(Qt::transparent);
+-	{
+-		auto p = QPainter(&result);
+-		PainterHighQualityEnabler hq(p);
+-		p.setPen(pen);
+-		p.setBrush(Qt::NoBrush);
+-		p.translate(x, y);
+-		const auto step = 360. / kTailCount;
+-		for (auto i = 0; i < kTailCount; i++) {
+-			p.rotate(step);
+-			p.drawLine(QPointF(), endTail);
+-			p.drawLine(startSubtail, endSubtail1);
+-			p.drawLine(startSubtail, endSubtail2);
++[[nodiscard]] QImage PrepareSprite(double radius, bool crystal, int ratio) {
++	const auto r = style::ConvertScaleExact(radius);
++	const auto side = int(std::ceil((r + 1.) * 2. * ratio));
++	auto image = QImage(side, side, QImage::Format_ARGB32_Premultiplied);
++	image.setDevicePixelRatio(ratio);
++	image.fill(Qt::transparent);
++	auto p = QPainter(&image);
++	p.setRenderHint(QPainter::Antialiasing);
++	p.translate(side / (2. * ratio), side / (2. * ratio));
++	if (crystal) {
++		p.setPen(QPen(
++			QColor(236, 246, 255),
++			style::ConvertScaleExact(0.95),
++			Qt::SolidLine,
++			Qt::RoundCap));
++		for (auto i = 0; i != 6; ++i) {
++			p.drawLine(QPointF(), QPointF(0., -r));
++			const auto stem = QPointF(0., -0.55 * r);
++			p.drawLine(stem, QPointF(0.28 * r, -0.81 * r));
++			p.drawLine(stem, QPointF(-0.28 * r, -0.81 * r));
++			p.rotate(60.);
+ 		}
++	} else {
++		p.setPen(Qt::NoPen);
++		p.setBrush(Qt::white);
++		p.drawEllipse(QPointF(), r, r);
+ 	}
+-	return result;
++	p.end();
++	return image;
+ }
+ 
+ } // namespace
+ 
+-Snowflakes::Snowflakes(Fn<void(const QRect &r)> updateCallback)
+-: _lifeLength({ 300 * 2, 100 * 2 })
+-, _deathTime({ 2000 * 5, 100 * 5 })
+-, _scale({ 60, 100 })
+-, _velocity({ 20 * 7, 4 * 7 })
+-, _angle({ 70, 40 })
+-, _relativeX({ 0, 100 })
+-, _relativeY({ -10, 70 })
+-, _appearProgressTill(200. / _deathTime.from)
+-, _disappearProgressAfter(_appearProgressTill)
+-, _dotMargins(3., 3., 3., 3.)
+-, _renderMargins(1., 1., 1., 1.)
+-, _animation([=](crl::time now) {
+-	if (now > _nextBirthTime && !_paused.at) {
+-		createParticle(now);
++Snowflakes::Snowflakes(Fn<void()> updateCallback)
++: _animation([=](crl::time now) {
++	if (now - _last < 14) {
++		return;
+ 	}
+-	if (_rectToUpdate.isValid()) {
+-		updateCallback(base::take(_rectToUpdate));
++	const auto dt = std::min((now - _last) / 1000., 0.08);
++	_last = now;
++	for (auto &particle : _particles) {
++		particle.progress += dt * particle.speed;
++		particle.progress -= std::floor(particle.progress);
++		particle.phase += dt * (0.65 + 2. * particle.speed);
+ 	}
++	updateCallback();
+ }) {
+-	{
+-		const auto from = _deathTime.from + _deathTime.length;
+-		auto r = bytes::vector(from + 1);
+-		base::RandomFill(r.data(), r.size());
+-
+-		const auto now = crl::now();
+-		for (auto i = -from; i < 0; i += randomInterval(_lifeLength, r[-i])) {
+-			createParticle(now + i);
+-		}
+-		updateCallback(_rectToUpdate);
+-	}
+-	if (!anim::Disabled()) {
+-		_animation.start();
++	const auto random = [] {
++		return QRandomGenerator::global()->generateDouble();
++	};
++	auto index = 0;
++	for (auto &particle : _particles) {
++		const auto crystal = (index % 5 == 2);
++		const auto foreground = (index % 2 == 0);
++		particle.lane = (index + random()) / _particles.size();
++		particle.progress = ((index * 7) % _particles.size() + random())
++			/ _particles.size();
++		particle.speed = (foreground ? 0.17 : 0.105) + random() * 0.065;
++		particle.phase = random() * 6.283185307;
++		particle.opacity = (foreground ? 0.67 : 0.39) + random() * 0.21;
++		particle.sprite = (crystal ? 2 : 0) + (foreground ? 1 : 0);
++		++index;
+ 	}
+ }
+ 
+-int Snowflakes::randomInterval(
+-		const Interval &interval,
+-		const bytes::type &random) const {
+-	return interval.from + (uchar(random) % interval.length);
+-}
+-
+-crl::time Snowflakes::timeNow() const {
+-	return _paused.at ? _paused.at : (crl::now() - _paused.diff);
++void Snowflakes::prepareSprites() {
++	_scale = style::Scale();
++	_ratio = style::DevicePixelRatio();
++	_sprites[0] = PrepareSprite(1., false, _ratio);
++	_sprites[1] = PrepareSprite(1.7, false, _ratio);
++	_sprites[2] = PrepareSprite(4., true, _ratio);
++	_sprites[3] = PrepareSprite(5.5, true, _ratio);
+ }
+ 
+-void Snowflakes::paint(QPainter &p, const QRectF &rect) {
++void Snowflakes::paint(QPainter &p, QRect rect) {
++	if (rect.isEmpty()) {
++		return;
++	}
++	if (_scale != style::Scale() || _ratio != style::DevicePixelRatio()) {
++		prepareSprites();
++	}
+ 	const auto opacity = p.opacity();
+-	PainterHighQualityEnabler hq(p);
+-	p.setPen(Qt::NoPen);
+-	p.setBrush(_brush);
+-	const auto now = timeNow();
++	const auto side = std::min(style::ConvertScale(18), rect.width() / 2);
++	const auto span = rect.width() - 2 * side;
++	p.save();
++	p.setClipRect(rect, Qt::IntersectClip);
++	p.setRenderHint(QPainter::SmoothPixmapTransform);
+ 	for (const auto &particle : _particles) {
+-		const auto progress = (now - particle.birthTime)
+-			/ float64(particle.deathTime - particle.birthTime);
+-		if (progress > 1.) {
+-			continue;
+-		}
+-		const auto appearProgress = std::clamp(
+-			progress / _appearProgressTill,
+-			0.,
+-			1.);
+-		const auto dissappearProgress = 1.
+-			- (std::clamp(progress - _disappearProgressAfter, 0., 1.)
+-				/ (1. - _disappearProgressAfter));
+-
+-		p.setOpacity(appearProgress * dissappearProgress * opacity);
+-
+-		const auto startX = rect.x() + rect.width() * particle.relativeX;
+-		const auto startY = rect.y() + rect.height() * particle.relativeY;
+-		const auto endX = startX + particle.velocityX;
+-		const auto endY = startY + particle.velocityY;
+-
+-		const auto x = anim::interpolateF(startX, endX, progress);
+-		const auto y = anim::interpolateF(startY, endY, progress);
+-
+-		if (particle.type == Type::Dot) {
+-			const auto renderRect = QRectF(x, y, 0., 0.)
+-				+ _dotMargins * particle.scale;
+-			p.drawEllipse(renderRect);
+-			_rectToUpdate |= renderRect.toRect() + _renderMargins;
+-		} else if (particle.type == Type::Snowflake) {
+-			const auto s = _sprite.size() / style::DevicePixelRatio();
+-			const auto h = s.height() / 2.;
+-			const auto pos = QPointF(x - h, y - h);
+-			p.drawImage(pos, _sprite);
+-			_rectToUpdate |= QRectF(pos, s).toRect() + _renderMargins;
+-		}
++		const auto t = particle.progress;
++		const auto fade = std::min({ 1., t * 7., (1. - t) * 5. });
++		const auto drift = std::sin(particle.phase) * side * 0.45;
++		const auto x = rect.x() + side + particle.lane * span + drift;
++		const auto &image = _sprites[particle.sprite];
++		const auto half = image.width() / (2. * _ratio);
++		const auto y = rect.y() + half + (rect.height() - 2. * half) * t;
++		p.setOpacity(opacity * particle.opacity * fade);
++		p.drawImage(QPointF(x - half, y - half), image);
+ 	}
+-	p.setOpacity(opacity);
++	p.restore();
+ }
+ 
+ void Snowflakes::setPaused(bool paused) {
+-	paused |= anim::Disabled();
+ 	if (paused) {
+-		_paused.diff = 0;
+-		_paused.at = crl::now();
+-	} else {
+-		_paused.diff = _paused.at ? (crl::now() - _paused.at) : 0;
+-		_paused.at = 0;
+-	}
+-}
+-
+-void Snowflakes::setBrush(QBrush brush) {
+-	_brush = std::move(brush);
+-	_sprite = PrepareSnowflake(_brush);
+-}
+-
+-void Snowflakes::createParticle(crl::time now) {
+-	constexpr auto kRandomSize = 9;
+-	auto random = bytes::vector(kRandomSize);
+-	base::RandomFill(random.data(), random.size());
+-
+-	auto i = 0;
+-	auto next = [&] { return random[i++]; };
+-
+-	_nextBirthTime = now + randomInterval(_lifeLength, next());
+-
+-	const auto angle = randomInterval(_angle, next());
+-	const auto velocity = randomInterval(_velocity, next());
+-	auto particle = Particle{
+-		.birthTime = now,
+-		.deathTime = now + randomInterval(_deathTime, next()),
+-		.scale = float64(randomInterval(_scale, next())) / 100.,
+-		.relativeX = float64(randomInterval(_relativeX, next())) / 100.,
+-		.relativeY = float64(randomInterval(_relativeY, next())) / 100.,
+-		.velocityX = std::cos(M_PI / 180. * angle) * velocity,
+-		.velocityY = std::sin(M_PI / 180. * angle) * velocity,
+-		.type = ((uchar(next()) % 2) == 1 ? Type::Snowflake : Type::Dot),
+-	};
+-	for (auto i = 0; i < _particles.size(); i++) {
+-		if (particle.birthTime > _particles[i].deathTime) {
+-			_particles[i] = particle;
+-			return;
+-		}
++		_animation.stop();
++	} else if (!_animation.animating()) {
++		_last = crl::now();
++		_animation.start();
+ 	}
+-	_particles.push_back(particle);
+ }
+ 
+-
+ } // namespace Ui
+diff --git a/Telegram/SourceFiles/ui/effects/snowflakes.h b/Telegram/SourceFiles/ui/effects/snowflakes.h
+index f08aa55..712e0ac 100644
+--- a/Telegram/SourceFiles/ui/effects/snowflakes.h
++++ b/Telegram/SourceFiles/ui/effects/snowflakes.h
+@@ -9,71 +9,37 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "ui/effects/animations.h"
+ 
++#include <QtGui/QImage>
++
++#include <array>
++
+ namespace Ui {
+ 
+ class Snowflakes final {
+ public:
+-	Snowflakes(Fn<void(const QRect &r)> updateCallback);
++	explicit Snowflakes(Fn<void()> updateCallback);
+ 
+-	void paint(QPainter &p, const QRectF &rect);
++	void paint(QPainter &p, QRect rect);
+ 	void setPaused(bool paused);
+-	void setBrush(QBrush brush);
+ 
+ private:
+-	enum class Type {
+-		Dot,
+-		Snowflake,
+-	};
+-
+-	struct Interval {
+-		int from = 0;
+-		int length = 0;
+-	};
+-
+ 	struct Particle {
+-		crl::time birthTime = 0;
+-		crl::time deathTime = 0;
+-		float64 scale = 0.;
+-		float64 alpha = 0.;
+-		float64 relativeX = 0.; // Relative to a width.
+-		float64 relativeY = 0.; // Relative to a height.
+-		float64 velocityX = 0.;
+-		float64 velocityY = 0.;
+-		Type type;
++		double lane = 0.;
++		double progress = 0.;
++		double speed = 0.;
++		double phase = 0.;
++		double opacity = 0.;
++		int sprite = 0;
+ 	};
+ 
+-	void createParticle(crl::time now);
+-	[[nodiscard]] crl::time timeNow() const;
+-	[[nodiscard]] int randomInterval(
+-		const Interval &interval,
+-		const gsl::byte &random) const;
+-
+-	const Interval _lifeLength;
+-	const Interval _deathTime;
+-	const Interval _scale;
+-	const Interval _velocity;
+-	const Interval _angle;
+-	const Interval _relativeX;
+-	const Interval _relativeY;
+-
+-	const float64 _appearProgressTill;
+-	const float64 _disappearProgressAfter;
+-	const QMarginsF _dotMargins;
+-	const QMargins _renderMargins;
+-
+-	Ui::Animations::Basic _animation;
+-	QImage _sprite;
+-
+-	std::vector<Particle> _particles;
+-
+-	crl::time _nextBirthTime = 0;
+-	struct {
+-		crl::time diff = 0;
+-		crl::time at = 0;
+-	} _paused;
+-	QBrush _brush;
++	void prepareSprites();
+ 
+-	QRect _rectToUpdate;
++	std::array<Particle, 20> _particles;
++	std::array<QImage, 4> _sprites;
++	int _scale = 0;
++	int _ratio = 0;
++	crl::time _last = 0;
++	Animations::Basic _animation;
+ 
+ };
+ 
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index 84e0a1d..5ebcd71 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -434,38 +434,21 @@ MainMenu::MainMenu(
+ 	initResetScaleButton();
+ 
+ 	if (CanCheckSpecialEvent() && CheckSpecialEvent()) {
+-		const auto snowLifetime = lifetime().make_state<rpl::lifetime>();
+-		const auto rebuild = [=] {
+-			const auto snowRaw = Ui::CreateChild<Ui::RpWidget>(this);
+-			const auto snow = snowLifetime->make_state<Ui::Snowflakes>(
+-				[=](const QRect &r) { snowRaw->update(r); });
+-			snow->setBrush(QColor(230, 230, 230));
+-			_showFinished.value(
+-			) | rpl::on_next([=](bool shown) {
+-				snow->setPaused(!shown);
+-			}, snowRaw->lifetime());
+-			snowRaw->paintRequest(
+-			) | rpl::on_next([=](const QRect &r) {
+-				auto p = Painter(snowRaw);
+-				p.fillRect(r, st::mainMenuBg);
+-				drawName(p);
+-				snow->paint(p, snowRaw->rect());
+-			}, snowRaw->lifetime());
+-			widthValue(
+-			) | rpl::on_next([=](int width) {
+-				snowRaw->setGeometry(0, 0, width, st::mainMenuCoverHeight);
+-			}, snowRaw->lifetime());
+-			snowRaw->show();
+-			snowRaw->lower();
+-			snowRaw->setAttribute(Qt::WA_TransparentForMouseEvents);
+-			snowLifetime->add([=] { base::unique_qptr{ snowRaw }; });
+-		};
+-		Window::Theme::IsNightModeValue(
+-		) | rpl::on_next([=](bool isNightMode) {
+-			snowLifetime->destroy();
+-			if (isNightMode) {
+-				rebuild();
++		rpl::combine(
++			Window::Theme::IsNightModeValue(),
++			anim::Disables()
++		) | rpl::on_next([=](bool night, bool disabled) {
++			if (night && !_snow) {
++				_snow = std::make_unique<Ui::Snowflakes>([=] {
++					update(0, 0, width(), st::mainMenuCoverNameTop);
++				});
++			} else if (!night) {
++				_snow = nullptr;
++			}
++			if (_snow) {
++				_snow->setPaused(disabled || !_showFinished || !isVisible());
+ 			}
++			update(0, 0, width(), st::mainMenuCoverNameTop);
+ 		}, lifetime());
+ 	}
+ 
+@@ -646,6 +629,9 @@ void MainMenu::parentResized() {
+ 
+ void MainMenu::showFinished() {
+ 	_showFinished = true;
++	if (_snow) {
++		_snow->setPaused(anim::Disabled() || !isVisible());
++	}
+ 
+ 	_controller->checkHighlightControl(
+ 		u"main-menu/emoji-status"_q,
+@@ -887,6 +873,10 @@ void MainMenu::setupEmojiStatusDismiss() {
+ 
+ bool MainMenu::eventHook(QEvent *event) {
+ 	const auto type = event->type();
++	if (_snow && (type == QEvent::Show || type == QEvent::Hide)) {
++		_snow->setPaused(
++			type == QEvent::Hide || !_showFinished || anim::Disabled());
++	}
+ 	if (type == QEvent::TouchBegin
+ 		|| type == QEvent::TouchUpdate
+ 		|| type == QEvent::TouchEnd
+@@ -906,7 +896,10 @@ void MainMenu::paintEvent(QPaintEvent *e) {
+ 	const auto cover = QRect(0, 0, width(), st::mainMenuCoverHeight);
+ 
+ 	p.fillRect(clip, st::mainMenuBg);
+-	if (cover.intersects(clip)) {
++	if (_snow && clip.top() < st::mainMenuCoverNameTop) {
++		_snow->paint(p, QRect(0, 0, width(), st::mainMenuCoverNameTop));
++	}
++	if (cover.intersects(clip) && clip.bottom() >= st::mainMenuCoverNameTop) {
+ 		drawName(p);
+ 	}
+ }
+diff --git a/Telegram/SourceFiles/window/window_main_menu.h b/Telegram/SourceFiles/window/window_main_menu.h
+index 5975e0e..4163be6 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.h
++++ b/Telegram/SourceFiles/window/window_main_menu.h
+@@ -25,6 +25,7 @@ class FlatLabel;
+ class UserpicButton;
+ class PopupMenu;
+ class ScrollArea;
++class Snowflakes;
+ class VerticalLayout;
+ class RippleButton;
+ class PlainShadow;
+@@ -112,7 +113,8 @@ private:
+ 
+ 	Ui::Controls::SwipeBackResult _swipeBackData;
+ 
+-	rpl::variable<bool> _showFinished = false;
++	std::unique_ptr<Ui::Snowflakes> _snow;
++	bool _showFinished = false;
+ 	bool _insideEventRedirect = false;
+ 	bool _emojiStatusDismissSetup = false;
+ 
+diff --git a/Telegram/build/telewhite_patch_batch53.py b/Telegram/build/telewhite_patch_batch53.py
+index 3d830de..0caf964 100644
+--- a/Telegram/build/telewhite_patch_batch53.py
++++ b/Telegram/build/telewhite_patch_batch53.py
+@@ -273,12 +273,14 @@ _place(
+ 	qint64 _telewhiteSheetFrost = 0;
+ 	QRect _telewhiteSheetPlace;
+ 	QSize _telewhiteSheetOuter;
++	quint64 _telewhiteSheetDesign = 0;
+ 	int _telewhiteSheetVersion = -1;''')
+ _place(
+     SHEETS,
+     MENU,
+     r'''#include "boxes/about_box.h"''',
+     r'''#include "boxes/about_box.h"
++#include "telewhite/telewhite_glass.h"
+ #include "telewhite/telewhite_mods.h"
+ #include "telewhite/telewhite_sheet.h"''')
+ _place(
+@@ -301,17 +303,6 @@ _place(
+ 	}
+ 
+ 	setupUserpicButton();''')
+-_place(
+-    SHEETS,
+-    MENU,
+-    r'''				p.fillRect(r, st::mainMenuBg);
+-				drawName(p);
+-				snow->paint(p, snowRaw->rect());''',
+-    r'''				if (!telewhitePaintSheet(p, r)) {
+-					p.fillRect(r, st::mainMenuBg);
+-				}
+-				drawName(p);
+-				snow->paint(p, snowRaw->rect());''')
+ _place(
+     SHEETS,
+     MENU,
+@@ -328,20 +319,15 @@ _place(
+ _place(
+     SHEETS,
+     MENU,
+-    r'''	p.fillRect(clip, st::mainMenuBg);
+-	if (cover.intersects(clip)) {
+-		drawName(p);
+-	}
+-}''',
+-    r'''	if (!telewhitePaintSheet(p, clip)) {
++    r'''p.fillRect(clip, st::mainMenuBg);''',
++    r'''if (!telewhitePaintSheet(p, clip)) {
+ 		p.fillRect(clip, st::mainMenuBg);
+-	}
+-	if (cover.intersects(clip)) {
+-		drawName(p);
+-	}
+-}
+-
+-// Telewhite: the main menu is a glass sheet made of the frosted copy
++	}''')
++_place(
++    SHEETS,
++    MENU,
++    r'''void MainMenu::drawName(Painter &p) {''',
++    r'''// Telewhite: the main menu is a glass sheet made of the frosted copy
+ // of the window that the stack of the layers keeps in its property.
+ bool MainMenu::telewhitePaintSheet(QPainter &p, QRect clip) {
+ 	if (!_telewhiteSheet) {
+@@ -355,8 +341,11 @@ bool MainMenu::telewhitePaintSheet(QPainter &p, QRect clip) {
+ 	const auto place = geometry();
+ 	const auto outer = stack ? stack->size() : size();
+ 	const auto version = style::PaletteVersion();
++	const auto &design = Telewhite::GlassTuningRef();
+ 	const auto ratio = style::DevicePixelRatio();
+ 	if (_telewhiteSheetImage.isNull()
++		|| _telewhiteSheetDesign != design.revision
++		|| _telewhiteSheetImage.devicePixelRatio() != ratio
+ 		|| _telewhiteSheetFrost != frostKey
+ 		|| _telewhiteSheetPlace != place
+ 		|| _telewhiteSheetOuter != outer
+@@ -370,7 +359,14 @@ bool MainMenu::telewhitePaintSheet(QPainter &p, QRect clip) {
+ 			style::ConvertScaleExact(Telewhite::kSheetRadius),
+ 			bg,
+ 			(bg.lightnessF() < 0.5),
+-			style::ConvertScaleExact(1.));
++			style::ConvertScaleExact(1.),
++			design.tint,
++			design.shine,
++			design.blurRadius);
++		if (_telewhiteSheetImage.isNull()) {
++			return false;
++		}
++		_telewhiteSheetDesign = design.revision;
+ 		_telewhiteSheetFrost = frostKey;
+ 		_telewhiteSheetPlace = place;
+ 		_telewhiteSheetOuter = outer;
+@@ -381,7 +377,9 @@ bool MainMenu::telewhitePaintSheet(QPainter &p, QRect clip) {
+ 		_telewhiteSheetImage,
+ 		QRect(clip.topLeft() * ratio, clip.size() * ratio));
+ 	return true;
+-}''')
++}
++
++void MainMenu::drawName(Painter &p) {''')
+ 
+ # A row of a glass sheet: no background, a capsule under the cursor.
+ _place(
+diff --git a/Telegram/build/telewhite_patch_batch55.py b/Telegram/build/telewhite_patch_batch55.py
+index b8bf94c..c5d759a 100644
+--- a/Telegram/build/telewhite_patch_batch55.py
++++ b/Telegram/build/telewhite_patch_batch55.py
+@@ -416,16 +416,6 @@ _edit(
+ 	_spent = timer.nsecsElapsed();''')
+ 
+ # The frost of a window: QImage::scaled() took three times longer.
+-_place(
+-    SPEED,
+-    SHEET,
+-    r'''#include "telewhite_liquid.h"
+-
+-#include <QtCore/QCoreApplication>''',
+-    r'''#include "telewhite_liquid.h"
+-#include "telewhite_liquid_fast.h"
+-
+-#include <QtCore/QCoreApplication>''')
+ _place(
+     SPEED,
+     SHEET,
+@@ -446,36 +436,6 @@ _place(
+ 	}
+ 	result.setDevicePixelRatio(ratio);
+ 	return result;''')
+-_place(
+-    SPEED,
+-    SHEET,
+-    r'''	auto result = LiquidBody(
+-		back,
+-		back,
+-		island,
+-		radius,
+-		LiquidBodyColor(body, dark),
+-		look,
+-		line);
+-	if (result.isNull()) {
+-		return back;
+-	}''',
+-    r'''	// Batch 55: the same glass, made faster.
+-	auto backdrop = LiquidBackdrop();
+-	backdrop.image = back;
+-	auto result = LiquidFastBody(
+-		backdrop,
+-		size,
+-		ratio,
+-		island,
+-		radius,
+-		LiquidBodyColor(body, dark),
+-		look,
+-		line);
+-	if (result.isNull()) {
+-		return back;
+-	}''')
+-
+ BUTTONS = 'Telegram/lib_ui/ui/widgets/buttons.cpp'
+ HISTORY = 'Telegram/SourceFiles/history/history_widget.cpp'
+ 
+diff --git a/Telegram/build/telewhite_patch_batch56.py b/Telegram/build/telewhite_patch_batch56.py
+index 1dc701f..07ef8fd 100644
+--- a/Telegram/build/telewhite_patch_batch56.py
++++ b/Telegram/build/telewhite_patch_batch56.py
+@@ -39,7 +39,6 @@ from telewhite_patch_batch48 import _edit, _place
+ GLASS = 'Telegram/SourceFiles/telewhite/telewhite_glass.h'
+ BACKDROP = 'Telegram/SourceFiles/telewhite/telewhite_glass_backdrop.h'
+ SNOWFALL = 'Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp'
+-SHEET = 'Telegram/SourceFiles/telewhite/telewhite_sheet.h'
+ LAYERS = 'Telegram/lib_ui/ui/layers/layer_widget.cpp'
+ PANEL = 'Telegram/SourceFiles/chat_helpers/tabbed_panel.cpp'
+ 
+@@ -67,6 +66,7 @@ _place(
+ 	quint64 liveKey = 0;
+ 	quint64 liveHash = 0;
+ 	qint64 liveMade = 0;
++	QPointer<QTimer> refresh;
+ };''')
+ 
+ _place(
+@@ -177,7 +177,16 @@ inline bool PaintGlassIslandLive(
+ 		// The frames are slow: the glass skips this one and is made
+ 		// again when the list stops.
+ 		const auto raw = widget.get();
+-		QTimer::singleShot(40, raw, [=] { raw->update(); });
++		if (!cache.refresh || cache.refresh->parent() != raw) {
++			cache.refresh = new QTimer(raw);
++			cache.refresh->setSingleShot(true);
++			QObject::connect(cache.refresh.data(), &QTimer::timeout, raw, [=] {
++				raw->update();
++			});
++		}
++		if (!cache.refresh->isActive()) {
++			cache.refresh->start(40);
++		}
+ 		PerfAdd("skip", 0);
+ 		return cached();
+ 	}
+@@ -186,6 +195,9 @@ inline bool PaintGlassIslandLive(
+ 	if (reduced.isNull()) {
+ 		return cached();
+ 	}
++	if (cache.refresh && cache.refresh->isActive()) {
++		cache.refresh->stop();
++	}
+ 	const auto hash = LiveHash(reduced);
+ 	GlassLiveOk() = true;
+ 	if (!cache.live.isNull()
+@@ -249,22 +261,17 @@ inline bool PaintGlassIsland(
+ 		GlassBackdropCache &cache,
+ 		QColor tint,
+ 		bool top) {
+-	const auto source = ResolveGlassSource(widget);
+-	if (!source) {
++	const auto section = GlassSection(widget);
++	if (!section) {
+ 		return false;
+ 	}
+ 	// Batch 56: of the pixels of the window when that can be done.
+-	if (const auto section = GlassSection(widget)) {
+-		if (PaintGlassIslandLive(
+-				p,
+-				widget,
+-				section,
+-				rect,
+-				cache,
+-				tint,
+-				top)) {
+-			return true;
+-		}
++	if (PaintGlassIslandLive(p, widget, section, rect, cache, tint, top)) {
++		return true;
++	}
++	const auto source = ResolveGlassSource(widget, section);
++	if (!source) {
++		return false;
+ 	}''')
+ 
+ # The list is rendered for the bars only while they can't read the
+@@ -653,12 +660,6 @@ _edit(
+ 	frame.image = std::move(image);''')
+ 
+ # A frost of the window is made of the pixels the window shows now.
+-_place(
+-    LIVE,
+-    SHEET,
+-    r'''#include "telewhite_liquid_fast.h"''',
+-    r'''#include "telewhite_liquid_fast.h"
+-#include "telewhite_live.h"''')
+ _edit(
+     LAYERS,
+     r'''		auto frost = Telewhite::SheetFrost(
+@@ -721,7 +722,7 @@ SNOW.append({
+     'file': SNOWFALL,
+     'find': r'''		_timer.cancel();
+ 		_flakes.clear();''',
+-    'replace': r'''		_timer.cancel();
++    'replace': r'''_timer.cancel();
+ 		_field.flakes.clear();''',
+ })
+ SNOW.append({
+@@ -765,7 +766,7 @@ SNOW.append({
+ 	}
+ 	update(region);
+ }''',
+-    'replace': r'''	_places.clear();
++    'replace': r'''_places.clear();
+ 	for (auto &flake : _field.flakes) {
+ 		_places.push_back(flakeRect(flake));
+ 		flake.y += flake.speed * speed * dt;
+diff --git a/Telegram/build/telewhite_patch_batch57.py b/Telegram/build/telewhite_patch_batch57.py
+index b98cc30..dbbb1a2 100644
+--- a/Telegram/build/telewhite_patch_batch57.py
++++ b/Telegram/build/telewhite_patch_batch57.py
+@@ -563,6 +563,18 @@ SNOW.append({
+ }''',
+ })
+ 
++_edit(
++    SNOWFALL,
++    r'''_places.clear();
++	for (auto &flake : _field.flakes) {
++		_places.push_back(flakeRect(flake));''',
++    r'''_places.clear();
++	const auto small = (_field.flakes.size() < 48);
++	for (auto &flake : _field.flakes) {
++		if (small) {
++			_places.push_back(flakeRect(flake));
++		}''')
++
+ # A slow step of the snow: one rect instead of a region of a thousand
+ # of the small ones, the region was made and painted slower.
+ _edit(
+@@ -583,7 +595,7 @@ _edit(
+ 	// rects took longer to make and to paint.
+ 	++Perf().snowSlow;
+ 	_field.ask();
+-	if (_field.flakes.size() < 48) {
++	if (small) {
+ 		auto region = QRegion();
+ 		auto index = size_t(0);
+ 		for (const auto &flake : _field.flakes) {
+diff --git a/Telegram/build/telewhite_patch_batch58.py b/Telegram/build/telewhite_patch_batch58.py
+index cf25cf0..426c27b 100644
+--- a/Telegram/build/telewhite_patch_batch58.py
++++ b/Telegram/build/telewhite_patch_batch58.py
+@@ -33,7 +33,6 @@ import telewhite_patch_batch57
+ from telewhite_patch_batch48 import _edit, _place
+ 
+ LIVE_H = 'Telegram/SourceFiles/telewhite/telewhite_live.h'
+-SHEET_H = 'Telegram/SourceFiles/telewhite/telewhite_sheet.h'
+ FRAME_H = 'Telegram/SourceFiles/telewhite/telewhite_frame.h'
+ SNOWFALL = 'Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp'
+ SANDBOX = 'Telegram/SourceFiles/core/sandbox.cpp'
+@@ -503,32 +502,6 @@ _edit(
+ 		shown.isNull() ? Ui::GrabWidgetToImage(outer, place) : shown,
+ 		4);
+ 	Telewhite::PerfAdd("panel", Telewhite::PerfNow() - telewhiteStarted);''')
+-_edit(
+-    SHEET_H,
+-    r'''	auto backdrop = LiquidBackdrop();
+-	backdrop.image = back;
+-	auto result = LiquidFastBody(
+-		backdrop,
+-		size,
+-		ratio,
+-		island,
+-		radius,
+-		LiquidBodyColor(body, dark),
+-		look,
+-		line);''',
+-    r'''	auto backdrop = LiquidBackdrop();
+-	backdrop.image = back;
+-	const auto started = PerfNow();
+-	auto result = LiquidFastBody(
+-		backdrop,
+-		size,
+-		ratio,
+-		island,
+-		radius,
+-		LiquidBodyColor(body, dark),
+-		look,
+-		line);
+-	PerfAdd("sheet", PerfNow() - started);''')
+ _place(
+     SLOW,
+     FRAME_H,
+diff --git a/Telegram/build/telewhite_patch_batch59.py b/Telegram/build/telewhite_patch_batch59.py
+index 602a304..a50eb77 100644
+--- a/Telegram/build/telewhite_patch_batch59.py
++++ b/Telegram/build/telewhite_patch_batch59.py
+@@ -33,8 +33,6 @@ import telewhite_patch_batch58
+ from telewhite_patch_batch48 import _place
+ 
+ LIVE_H = 'Telegram/SourceFiles/telewhite/telewhite_live.h'
+-FAST_H = 'Telegram/SourceFiles/telewhite/telewhite_liquid_fast.h'
+-SHEET_H = 'Telegram/SourceFiles/telewhite/telewhite_sheet.h'
+ SNOWFALL = 'Telegram/SourceFiles/telewhite/telewhite_snowfall.cpp'
+ SANDBOX = 'Telegram/SourceFiles/core/sandbox.cpp'
+ LAYER = 'Telegram/lib_ui/ui/layers/layer_widget.cpp'
+@@ -265,123 +263,6 @@ _place(
+ 
+ OPEN = []
+ 
+-# The frost of a window is stretched in several threads.
+-_place(
+-    OPEN,
+-    FAST_H,
+-    r'''#include <QtCore/QElapsedTimer>
+-
+-#include <array>''',
+-    r'''#include <QtCore/QElapsedTimer>
+-
+-#include <array>
+-#include <thread>''')
+-_place(
+-    OPEN,
+-    FAST_H,
+-    r'''	auto between = std::vector<quint32>(size_t(sourceWidth) + 1);
+-	const auto data = between.data();
+-	const auto taps = indexes.data();
+-	const auto parts = weights.data();
+-	for (auto y = 0; y != height; ++y) {
+-		const auto sy = std::clamp(''',
+-    r'''	const auto taps = indexes.data();
+-	const auto parts = weights.data();
+-	// Batch 59: the rows are made in several threads, a frost of a whole
+-	// window took 5-7 ms in one.
+-	const auto rows = [&](int from, int till) {
+-	auto between = std::vector<quint32>(size_t(sourceWidth) + 1);
+-	const auto data = between.data();
+-	for (auto y = from; y != till; ++y) {
+-		const auto sy = std::clamp(''')
+-_place(
+-    OPEN,
+-    FAST_H,
+-    r'''		for (auto x = 0; x != width; ++x) {
+-			const auto index = taps[x];
+-			row[x] = mix(data[index], data[index + 1], parts[x]);
+-		}
+-	}
+-	return result;''',
+-    r'''		for (auto x = 0; x != width; ++x) {
+-			const auto index = taps[x];
+-			row[x] = mix(data[index], data[index + 1], parts[x]);
+-		}
+-	}
+-	};
+-	const auto cores = int(std::thread::hardware_concurrency());
+-	const auto count = ((qint64(width) * height < 400000) || (height < 64))
+-		? 1
+-		: std::clamp(cores, 1, 4);
+-	if (count < 2) {
+-		rows(0, height);
+-	} else {
+-		auto pool = std::vector<std::thread>();
+-		pool.reserve(size_t(count - 1));
+-		for (auto i = 1; i != count; ++i) {
+-			const auto from = int(qint64(height) * i / count);
+-			const auto till = int(qint64(height) * (i + 1) / count);
+-			pool.emplace_back([&rows, from, till] {
+-				rows(from, till);
+-			});
+-		}
+-		rows(0, height / count);
+-		for (auto &thread : pool) {
+-			thread.join();
+-		}
+-	}
+-	return result;''')
+-
+-# The picture of a window is reduced for its frost in several threads.
+-_place(
+-    OPEN,
+-    SHEET_H,
+-    r'''	for (auto y = 0; y != height; ++y) {
+-		const quint32 *lines[4] = { nullptr, nullptr, nullptr, nullptr };''',
+-    r'''	// Batch 59: the rows are made in several threads.
+-	const auto rows = [&](int begin, int end) {
+-	for (auto y = begin; y != end; ++y) {
+-		const quint32 *lines[4] = { nullptr, nullptr, nullptr, nullptr };''')
+-_place(
+-    OPEN,
+-    SHEET_H,
+-    r'''			row[x] = 0xFF000000U
+-				| ((red / 16U) << 16)
+-				| ((green / 16U) << 8)
+-				| (blue / 16U);
+-		}
+-	}
+-	return result;''',
+-    r'''			row[x] = 0xFF000000U
+-				| ((red / 16U) << 16)
+-				| ((green / 16U) << 8)
+-				| (blue / 16U);
+-		}
+-	}
+-	};
+-	const auto cores = int(std::thread::hardware_concurrency());
+-	const auto count = ((width * height < 8000) || (height < 16))
+-		? 1
+-		: std::clamp(cores, 1, 4);
+-	if (count < 2) {
+-		rows(0, height);
+-	} else {
+-		auto pool = std::vector<std::thread>();
+-		pool.reserve(size_t(count - 1));
+-		for (auto i = 1; i != count; ++i) {
+-			const auto begin = height * i / count;
+-			const auto end = height * (i + 1) / count;
+-			pool.emplace_back([&rows, begin, end] {
+-				rows(begin, end);
+-			});
+-		}
+-		rows(0, height / count);
+-		for (auto &thread : pool) {
+-			thread.join();
+-		}
+-	}
+-	return result;''')
+-
+ # The picture of the window without the flakes of the snow.
+ _place(
+     OPEN,
+diff --git a/Telegram/build/telewhite_patch_batch65.py b/Telegram/build/telewhite_patch_batch65.py
+index c00985c..b9578c3 100644
+--- a/Telegram/build/telewhite_patch_batch65.py
++++ b/Telegram/build/telewhite_patch_batch65.py
+@@ -68,6 +68,7 @@ private:
+ 	const Fn<void()> _failed;
+ 	QPointer<QWidget> _top;
+ 	std::unique_ptr<SnowLayer> _layer;
++	double _ratio = 0.;
+ 	bool _active = false;
+ 	bool _broken = false;
+ 	bool _queued = false;
+@@ -113,6 +114,7 @@ bool SnowLayerHost::eventFilter(QObject *o, QEvent *e) {
+ 		sync();
+ 	} else if ((type == QEvent::Show)
+ 		|| (type == QEvent::Hide)
++		|| (type == QEvent::ScreenChangeInternal)
+ 		|| (type == QEvent::WindowStateChange)
+ 		|| (type == QEvent::WinIdChange)
+ 		|| (type == QEvent::ParentChange)) {
+@@ -158,6 +160,7 @@ void SnowLayerHost::sync() {
+ 		&& !_broken
+ 		&& top
+ 		&& top->isVisible()
++		&& _parent->isVisible()
+ 		&& !top->isMinimized()
+ 		&& (_parent->width() > 0)
+ 		&& (_parent->height() > 0);
+@@ -181,9 +184,13 @@ void SnowLayerHost::sync() {
+ 			return;
+ 		}
+ 		_layer = std::move(layer);
+-		look();
++		_ratio = 0.;
+ 	}
+ 	const auto ratio = top->devicePixelRatioF();
++	if (ratio != _ratio) {
++		_ratio = ratio;
++		look();
++	}
+ 	const auto origin = _parent->mapTo(top, QPoint());
+ 	_layer->place(
+ 		int(std::lround(origin.x() * ratio)),
+diff --git a/Telegram/build/tests/telewhite_effects_test.cpp b/Telegram/build/tests/telewhite_effects_test.cpp
+new file mode 100644
+index 0000000..d598844
+--- /dev/null
++++ b/Telegram/build/tests/telewhite_effects_test.cpp
+@@ -0,0 +1,180 @@
++/*
++This file is part of Telewhite, a fork of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "telewhite/telewhite_sheet.h"
++#include "telewhite/telewhite_snow_layer.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++
++namespace {
++
++void Check(bool ok, const char *what) {
++	if (!ok) {
++		std::fprintf(stderr, "Failed: %s\n", what);
++		std::exit(1);
++	}
++}
++
++[[nodiscard]] QImage Pattern(QSize size) {
++	auto result = QImage(size, QImage::Format_RGB32);
++	auto random = std::mt19937(79);
++	for (auto y = 0; y != size.height(); ++y) {
++		const auto row = reinterpret_cast<QRgb*>(result.scanLine(y));
++		for (auto x = 0; x != size.width(); ++x) {
++			row[x] = 0xFF000000U | random();
++		}
++	}
++	return result;
++}
++
++void CheckReduction() {
++	const auto source = Pattern(QSize(91, 83));
++	Check(Telewhite::LiveReduce(source, source.rect(), 0).isNull(), "block");
++	Check(Telewhite::LiveReduce(source, QRect(-1, 0, 4, 4), 4).isNull(), "bounds");
++	for (const auto block : { 1, 3, 4, 8, 12 }) {
++		for (auto w = 1; w <= 23; ++w) {
++			for (auto h = 1; h <= 23; ++h) {
++				const auto area = QRect(3, 5, w, h);
++				const auto scaled = Telewhite::LiveReduce(source, area, block);
++				Check(scaled.width() == (w + block - 1) / block, "width");
++				Check(scaled.height() == (h + block - 1) / block, "height");
++				for (auto y = 0; y < h; y += block) {
++					for (auto x = 0; x < w; x += block) {
++						auto r = 0, g = 0, b = 0, n = 0;
++						for (auto j = y; j < std::min(h, y + block); ++j) {
++							for (auto i = x; i < std::min(w, x + block); ++i) {
++								const auto c = source.pixel(3 + i, 5 + j);
++								r += qRed(c);
++								g += qGreen(c);
++								b += qBlue(c);
++								++n;
++							}
++						}
++						const auto mean = [&](int sum) { return (sum + n / 2) / n; };
++						Check(scaled.pixel(x / block, y / block)
++							== qRgb(mean(r), mean(g), mean(b)), "partial blocks");
++					}
++				}
++			}
++		}
++	}
++}
++
++void CheckFrost() {
++	const auto source = Pattern(QSize(1323, 705));
++	const auto target = QSize(165, 88);
++	const auto image = Telewhite::SheetShrink(source, target);
++	for (auto y = 0; y != target.height(); ++y) {
++		for (auto x = 0; x != target.width(); ++x) {
++			auto r = 0, g = 0, b = 0;
++			for (auto j = 0; j != 4; ++j) {
++				for (auto i = 0; i != 4; ++i) {
++					const auto pixel = source.pixel(
++						int((4 * x + i + 0.5) * source.width() / (4 * target.width())),
++						int((4 * y + j + 0.5) * source.height() / (4 * target.height())));
++					r += qRed(pixel);
++					g += qGreen(pixel);
++					b += qBlue(pixel);
++				}
++			}
++			Check(image.pixel(x, y) == qRgb(r / 16, g / 16, b / 16), "frost");
++		}
++	}
++	auto &workers = Telewhite::LiquidWorkers();
++	const auto threads = workers.maxThreadCount();
++	workers.setMaxThreadCount(1);
++	const auto frost = Telewhite::SheetFrost(source);
++	workers.setMaxThreadCount(4);
++	Check(frost.size() == source.size(), "frost size");
++	for (auto i = 0; i != 4; ++i) {
++		Check(frost == Telewhite::SheetFrost(source), "parallel frost");
++	}
++	workers.setMaxThreadCount(threads);
++}
++
++void CheckSheet() {
++	const auto outer = QSize(524, 336);
++	auto frost = Pattern(outer);
++	for (const auto dark : { false, true }) {
++		for (const auto ratio : { 1., 1.5, 2. }) {
++			const auto render = [&](QRect rect, double tint, double shine, int blur) {
++				return Telewhite::SheetGlass(
++					frost,
++					rect,
++					outer,
++					ratio,
++					18.,
++					dark ? QColor(26, 30, 43) : QColor(250, 250, 251),
++					dark,
++					1.,
++					tint,
++					shine,
++					blur);
++			};
++			const auto rect = QRect(8, 8, 274, 320);
++			const auto glass = render(rect, 0.72, 1., 9);
++			Check(glass.size() == rect.size() * ratio, "glass size");
++			Check(glass.devicePixelRatio() == ratio, "pixel ratio");
++			Check(!qAlpha(glass.pixel(0, 0)), "clear corner");
++			Check(qAlpha(glass.pixel(glass.rect().center())) == 255, "solid middle");
++			Check(glass != render(rect, 0.95, 1., 9), "tint");
++			Check(glass != render(rect, 0.72, 0., 9), "shine");
++			Check(glass != render(rect, 0.72, 1., 2), "blur");
++			Check(render(QRect(), 0.72, 1., 9).isNull(), "empty sheet");
++			Check(!render(QRect(0, 0, 7, 5), 0.72, 1., 9).isNull(), "small sheet");
++		}
++	}
++	frost.fill(Qt::white);
++	const auto bright = Telewhite::SheetGlass(
++		frost, QRect(0, 0, 100, 100), outer, 1., 18.,
++		QColor(27, 30, 40), true, 1., 0.30, 2., 9);
++	Check(qGray(bright.pixel(50, 50)) < 120, "text over white wallpaper");
++	frost = QImage();
++	Check(!Telewhite::SheetGlass(
++		frost, QRect(0, 0, 100, 100), outer, 1., 18.,
++		Qt::black, true, 1., 0.72, 1., 9).isNull(), "no backdrop");
++}
++
++#ifdef Q_OS_WIN
++void CheckWorker() {
++	const auto owner = CreateWindowExW(
++		WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, -32000, -32000,
++		200, 150, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
++	Check(owner != nullptr, "owner");
++	auto layer = Telewhite::SnowLayer();
++	for (auto i = 0; i != 8; ++i) {
++		Check(layer.start(owner), "start");
++		layer.place(0, 0, 200, 150);
++		layer.setLook(i % 4, i % 4, 0xFFFFFFU, 1000);
++		if (i % 2) {
++			layer.setShown(true);
++			Sleep(30);
++			layer.setLook(3, 2, 0x8060FFU, 2000);
++			layer.place(0, 0, 140, 80);
++			layer.setShown(false);
++			Sleep(25);
++			layer.setShown(true);
++		}
++		layer.stop();
++		Check(layer.owner() == nullptr, "stop");
++	}
++	DestroyWindow(owner);
++}
++#endif // Q_OS_WIN
++
++} // namespace
++
++int main() {
++	CheckReduction();
++	CheckFrost();
++	CheckSheet();
++#ifdef Q_OS_WIN
++	CheckWorker();
++#endif // Q_OS_WIN
++	std::puts("Telewhite effects OK");
++}
+diff --git a/docs/TELEWHITE_BATCH_79.md b/docs/TELEWHITE_BATCH_79.md
+new file mode 100644
+index 0000000..3fb6fd7
+--- /dev/null
++++ b/docs/TELEWHITE_BATCH_79.md
+@@ -0,0 +1,34 @@
++# Telewhite, батч 79. Снег и стекло
++
++## Что изменилось
++
++- Праздничные снежинки рисует само боковое меню. При движении снега оно обновляет область над именем. Удалён отдельный слой, который заново рисовал фон и имя. Четыре изображения частиц хранятся до смены масштаба. У частиц разная скорость, плавное появление, боковое движение и затухание.
++- Праздничный снег сохранил прежние условия показа. Он появляется в ночной теме с 24 декабря по 1 января включительно. До завершения открытия, при скрытии меню и при отключённых анимациях часы эффекта остановлены.
++- У общего снегопада и снегопада в чатах меньше крупных непрозрачных точек. Сохранились настройки количества и скорости. Скрытый слой Windows ждёт сигнала показа или завершения работы. При смене плотности экрана он обновляет размер частиц. Скрытый виджет чата останавливает таймер.
++- Для стекла бокового меню используется уменьшенный фрагмент уже размытого окна. Кромка, блик и итоговая картинка рисуются в разрешении экрана. Меню учитывает прозрачность, блик и размытие из настройки оформления. Яркие фрагменты под текстом тёмной темы приглушены.
++- В стеклянных панелях чата расчёт обоев выполняется только при недоступности текущего кадра. Обновления при перегрузке используют один таймер. Ускорено усреднение блоков 4×4 и 8×8.
++- Уменьшение и растягивание фона используют общий пул Qt. Потоки записывают непересекающиеся строки в буфер, полученный до распараллеливания. Обработка небольшой картинки остаётся в потоке вызова.
++
++## Замеры
++
++Тест проводился отдельно от клиента на Windows x64, MSVC 2022, Qt 6.8.3, с оптимизацией /O2 без LTO. Сравнение с dev до изменений. Результат в таблице — медиана пяти медиан. В каждой серии четыре прогрева, затем 50 вызовов для меню, 400 для полосы или 18 для окна. Плотность 2× удваивает каждое измерение в физических пикселях. Время подготовки стекла меню не включает подготовку фона окна.
++
++| Этап и размер в логических пикселях | Плотность | До, мс | После, мс |
++| --- | --- | ---: | ---: |
++| Стекло меню 274×884 | 1× | 3,582 | 2,264 |
++| Стекло меню 274×884 | 2× | 17,862 | 7,836 |
++| Уменьшение фона полосы 1200×72 | 1× | 0,0963 | 0,0320 |
++| Уменьшение фона полосы 1200×72 | 2× | 0,1901 | 0,1174 |
++| Размытие окна 1440×900 | 1× | 1,930 | 1,636 |
++| Размытие окна 1440×900 | 2× | 4,406 | 4,226 |
++
++Разброс времени размытия всего окна при 2× больше разницы медиан. Устойчивое ускорение этого этапа при 2× пока не подтверждено. Время открытия клиента, FPS при прокрутке реальной переписки и расход батареи не измерялись.
++
++## Проверка
++
++1. На чистом дереве с подмодулем lib_ui запустить `python Telegram/build/telewhite_check.py`. Проверка должна пройти для всех 124 функций.
++2. Для теста `Telegram/build/tests/telewhite_effects_test.cpp` нужны исходники после применения патчей штатным configure.py, путь включения `Telegram/SourceFiles`, C++20 и Qt Core, Gui, Widgets. В Windows нужны также NOMINMAX, User32 и Gdi32. Тест сравнивает усреднение с прямым расчётом, однопоточное и многопоточное размытие, проверяет тёмную и светлую темы, масштаб, пустой фон и повторный запуск слоя Windows.
++3. В отдельном стенде Qt проверены 84 кадра снега с разными масштабами, пауза, смена темы, повторное использование стекла и объединение отложенных обновлений. Время и зависимости окружения клиента заменены тестовыми.
++4. После полной сборки проверить на реальном клиенте открытие и закрытие меню, режимы снегопада, ввод и прокрутку чата, сворачивание и восстановление окна, перенос между мониторами и режим с выключенным стеклом.
++
++Полная сборка и проверка установленного приложения не выполнялись. У локальной копии нет подготовленных библиотек Telegram Desktop для Windows и настроенного каталога out.
