@@ -1,5 +1,5 @@
 name: Telewhite beta for Windows.
-run-name: Telewhite 7.5.4 • Prepare Windows libraries
+run-name: Telewhite 7.5.4 • Windows x64
 
 on:
   workflow_dispatch:
@@ -31,8 +31,8 @@ jobs:
         generator: ["Ninja Multi-Config"]
 
     env:
-      UPLOAD_ARTIFACT: "false"
-      ONLY_CACHE: "true"
+      UPLOAD_ARTIFACT: "true"
+      ONLY_CACHE: "false"
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
       # A build time patch of Telewhite that no longer applies fails the
       # build instead of a green build without the feature.
@@ -68,7 +68,7 @@ jobs:
       - name: Clone.
         uses: actions/checkout@v7
         with:
-          repository: telegramdesktop/tdesktop
+          repository: lucudar/tdesktop
           ref: ${{ env.SOURCE_REF }}
           submodules: recursive
           path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
@@ -80,20 +80,16 @@ jobs:
           SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse --short=10 HEAD)
           echo "SOURCE_SHA=$SHA" >> $GITHUB_ENV
           echo "SOURCE_FULL_SHA=$(git -C "$TBUILD/$REPO_NAME" rev-parse HEAD)" >> $GITHUB_ENV
-          echo "Основа telegramdesktop/tdesktop: \`$SOURCE_REF\` @ \`$SHA\`" >> $GITHUB_STEP_SUMMARY
+          echo "Сборка lucudar/tdesktop: \`$SOURCE_REF\` @ \`$SHA\`" >> $GITHUB_STEP_SUMMARY
 
-      - name: Match the fork's dav1d mirror fallback.
-        shell: python
+      # Seconds instead of hours: every build time patch must still apply
+      # to these sources, before the libraries and the compiler.
+      - name: Telewhite patches check.
+        shell: bash
         run: |
-          import os
-          from pathlib import Path
-          path = Path(os.environ["TBUILD"]) / "tdesktop" / os.environ["PREPARE_PATH"]
-          source = path.read_text(encoding="utf-8")
-          original = 'stage(\'dav1d\', """\n    git clone -b 1.5.5 https://code.videolan.org/videolan/dav1d.git\n'
-          assert source.count(original) == 1
-          replacement = '# code.videolan.org refuses connections from some networks, so try the\n# official GitHub mirror first and keep the original host as the fallback.\nstage(\'dav1d\', """\n    git clone -b 1.5.5 https://github.com/videolan/dav1d.git || git clone -b 1.5.5 https://code.videolan.org/videolan/dav1d.git\n'
-          line_end = "\r\n" if b"\r\n" in path.read_bytes() else "\n"
-          path.write_text(source.replace(original, replacement), encoding="utf-8", newline=line_end)
+          CHECK="$TBUILD/$REPO_NAME/Telegram/build/telewhite_check.py"
+          test -f "$CHECK"
+          python "$CHECK" --root "$TBUILD/$REPO_NAME"
 
       - name: First set up.
         shell: bash
@@ -196,13 +192,15 @@ jobs:
           }
           $dirs += @(Get-ChildItem 'C:\', 'C:\Program Files' -Directory -Filter 'Julia*' -ErrorAction SilentlyContinue |
             ForEach-Object FullName)
-          $removals = foreach ($d in $dirs) {
+          if ('${{ runner.environment }}' -ne 'github-hosted') { throw 'Expected a hosted runner.' }
+          $dirs | ForEach-Object -ThrottleLimit 8 -Parallel {
+            $d = $_
             if ($d -and (Test-Path -LiteralPath $d)) {
-              Start-Process cmd.exe -ArgumentList "/c rmdir /s /q `"$d`" 2>nul" -NoNewWindow -PassThru
+              $path = (Resolve-Path -LiteralPath $d).ProviderPath
+              if ($path -eq [IO.Path]::GetFullPath($d) -and $path -ne [IO.Path]::GetPathRoot($path)) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              }
             }
-          }
-          if ($removals) {
-            $removals | Wait-Process
           }
           Get-ChildItem $env:TEMP -Filter *.tzst -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
           Show-Free
@@ -262,6 +260,423 @@ jobs:
         shell: pwsh
         run: Get-PSDrive C | Select-Object Used, Free
 
+      - name: Read configuration matrix.
+        shell: bash
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          ARTIFACT_NAME="Telewhite beta"
+
+          ARCH=""
+          if [ -n "${{ matrix.arch }}" ]; then
+            case "${{ matrix.arch }}" in
+              x64_x86) ARCH="x86";;
+              arm64) ARCH="arm";;
+              *) ARCH="${{ matrix.arch }}";;
+            esac
+            echo "Architecture from matrix: $ARCH"
+            ARTIFACT_NAME="${ARTIFACT_NAME} ${{ matrix.arch }}"
+          fi
+
+          if [ -n "${{ matrix.qt }}" ]; then
+            ARTIFACT_NAME="${ARTIFACT_NAME} ${{ matrix.qt }}"
+          fi
+
+          GENERATOR=""
+          if [ -n "${{ matrix.generator }}" ]; then
+            GENERATOR="-G \"${{ matrix.generator }}\""
+            echo "Generator from matrix: $GENERATOR"
+          fi
+          echo "TDESKTOP_BUILD_GENERATOR=$GENERATOR" >> $GITHUB_ENV
+
+          [ -n "$GENERATOR" ] && ARCH=""
+          echo "TDESKTOP_BUILD_ARCH=$ARCH" >> $GITHUB_ENV
+
+          DEFINE=""
+          if [ -n "${{ matrix.defines }}" ]; then
+            DEFINE="-D ${{ matrix.defines }}=ON"
+            echo "Define from matrix: $DEFINE"
+            ARTIFACT_NAME="${ARTIFACT_NAME} ${{ matrix.defines }}"
+          fi
+          echo "TDESKTOP_BUILD_DEFINE=$DEFINE" >> $GITHUB_ENV
+
+          ARTIFACT_NAME="${ARTIFACT_NAME} ${SOURCE_SHA}"
+          echo "ARTIFACT_NAME=$ARTIFACT_NAME" >> $GITHUB_ENV
+
+          API="-D TDESKTOP_API_TEST=ON"
+          if [ -n "$API_ID" ] && [ -n "$API_HASH" ]; then
+            echo "Use the repository API credentials."
+            echo "::notice title=API keys::The repository API credentials from Secrets are used."
+            API="-D TDESKTOP_API_ID=$API_ID -D TDESKTOP_API_HASH=$API_HASH"
+          elif [ $GITHUB_REF == 'refs/heads/nightly' ]; then
+            echo "Use the open credentials."
+            API="-D TDESKTOP_API_ID=611335 -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c"
+          else
+            echo "::warning title=API keys::Secrets TDESKTOP_API_ID and TDESKTOP_API_HASH are not set, the test API credentials are used."
+          fi
+          echo "TDESKTOP_BUILD_API=$API" >> $GITHUB_ENV
+
       - name: Free up some disk space.
         shell: bash
         run: bash "$TBUILD/$REPO_NAME/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      # Save library caches right away, so a failing app build does not throw
+      # away an hour of library compilation (post-job saves only on success).
+      - name: Save ThirdParty cache.
+        if: steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.OS }}-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+
+      - name: Save Libraries cache.
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-${{ matrix.arch }}-libs-release-${{ env.CACHE_KEY }}
+
+      - name: Save Qt cache.
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: ${{ runner.OS }}-${{ matrix.arch }}-${{ matrix.qt || 'qt' }}-release-${{ env.CACHE_KEY }}
+
+      # Four cl.exe processes on 16 GB ran out of heap (C1060) on the large
+      # Telewhite sources, so give the compiler a pagefile on the roomy D:.
+      - name: Pagefile for the compiler.
+        if: env.ONLY_CACHE == 'false'
+        uses: al-cheb/configure-pagefile-action@v1.5
+        with:
+          minimum-size: 16GB
+          maximum-size: 32GB
+          disk-root: 'D:'
+
+      # Build cache: the out folder of a compatible build. Sources
+      # that did not change since that build get an old timestamp, so Ninja
+      # rebuilds only the changed files and the files that depend on them.
+      - name: Build cache.
+        id: cache-build
+        if: env.ONLY_CACHE == 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
+          key: ${{ runner.OS }}-${{ matrix.arch }}-build-ninja-${{ env.CACHE_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.OS }}-${{ matrix.arch }}-build-ninja-${{ env.CACHE_KEY }}-
+
+      - name: Source timestamps for the build cache.
+        if: env.ONLY_CACHE == 'false' && steps.cache-build.outputs.cache-matched-key != ''
+        shell: python
+        run: |
+          import os, subprocess
+          root = os.path.join(os.environ['TBUILD'], os.environ['REPO_NAME'])
+          manifest = os.path.join(root, 'out', 'telewhite-sources.txt')
+          if not os.path.isfile(manifest):
+              print('No sources list in the build cache, full build.')
+              raise SystemExit(0)
+          old = {}
+          with open(manifest, encoding='utf-8') as f:
+              for line in f:
+                  sha, _, path = line.rstrip('\n').partition(' ')
+                  if path:
+                      old[path] = sha
+          listing = subprocess.run(
+              ['git', '-C', root, 'ls-files', '-s', '-z', '--recurse-submodules'],
+              capture_output=True, check=True).stdout.decode('utf-8')
+          stamp = 1577836800 # 2020-01-01, older than anything in the build cache.
+          same = 0
+          changed = []
+          for entry in listing.split('\0'):
+              if not entry:
+                  continue
+              meta, _, path = entry.partition('\t')
+              sha = meta.split(' ')[1]
+              full = os.path.join(root, path)
+              if old.get(path) == sha and os.path.isfile(full) and not os.path.islink(full):
+                  os.utime(full, (stamp, stamp))
+                  same += 1
+              else:
+                  changed.append(path)
+          line = f'Unchanged since the cached build: {same}, changed or new: {len(changed)}.'
+          print(line)
+          for path in changed:
+              print('  ' + path)
+          # The list of rebuilt sources, readable without signing in.
+          shown = [line] + changed[:50] + (['...'] if len(changed) > 50 else [])
+          text = '\n'.join(shown).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::notice title=Build cache sources::{text}')
+
+      # Logs need sign-in, annotations do not: turn compiler and linker
+      # errors into annotations of the run.
+      - name: Problem matcher.
+        if: env.ONLY_CACHE == 'false'
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/telewhite-matcher.json" << 'EOF'
+          {
+            "problemMatcher": [
+              {
+                "owner": "telewhite-msvc",
+                "pattern": [
+                  {
+                    "regexp": "^((?:\\s*\\d+>)?([^\\s].*?)\\((\\d+)(?:,\\s*(\\d+))?\\)\\s*:\\s+(?:fatal\\s+)?(error|warning)\\s*([A-Za-z]*\\d+)?\\s*:.*)$",
+                    "message": 1, "file": 2, "line": 3, "column": 4, "severity": 5, "code": 6
+                  }
+                ]
+              },
+              {
+                "owner": "telewhite-link",
+                "pattern": [
+                  {
+                    "regexp": "^(\\s*\\S.*?\\s+:\\s+(?:Command line\\s+)?(?:fatal\\s+)?(error|warning)\\s+((?:LNK|D|U|RC|CVT)\\d+)\\s*:.*)$",
+                    "message": 1, "severity": 2, "code": 3
+                  }
+                ]
+              },
+              {
+                "owner": "telewhite-cmake",
+                "pattern": [
+                  {
+                    "regexp": "^(CMake Error.*)$",
+                    "message": 1
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+          echo "::add-matcher::$RUNNER_TEMP/telewhite-matcher.json"
+
+      - name: Telegram Desktop build.
+        id: build
+        if: env.ONLY_CACHE == 'false'
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+
+          call configure.bat ^
+          %TDESKTOP_BUILD_GENERATOR% ^
+          %TDESKTOP_BUILD_ARCH% ^
+          ${{ matrix.qt }} ^
+          %TDESKTOP_BUILD_API% ^
+          -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D CMAKE_COMPILE_WARNING_AS_ERROR=ON ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF ^
+          %TDESKTOP_BUILD_DEFINE%
+          if errorlevel 1 exit /b 1
+
+          cmake --build ..\out --config Release --parallel -- -k 0 > %TBUILD%\telewhite-build.log 2>&1
+          set BUILD_EXIT=%ERRORLEVEL%
+          type %TBUILD%\telewhite-build.log
+          exit /b %BUILD_EXIT%
+
+      # Problem matchers keep at most 10 errors per step, and the linker
+      # lists the missing symbols on lines they may skip: show the error
+      # lines of the build log as annotations, they need no sign-in.
+      - name: Build errors.
+        if: failure() && steps.build.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:TBUILD 'telewhite-build.log'
+          if (!(Test-Path $log)) {
+            Write-Output 'No build log.'
+            exit 0
+          }
+          # Decorated names like (?Name@@YAXXZ) only repeat the readable ones.
+          $lines = @(Get-Content $log |
+            Where-Object { $_ -match '^FAILED: |: (fatal )?error |unresolved external|CMake Error' } |
+            ForEach-Object { $_ -replace ' \(\?\S*\)', '' } |
+            ForEach-Object { if ($_.Length -gt 1200) { $_.Substring(0, 1200) + ' ...' } else { $_ } } |
+            Select-Object -Unique |
+            Select-Object -First 27)
+          $index = 0
+          for ($i = 0; $i -lt $lines.Count; $i += 3) {
+            $index++
+            $chunk = ($lines[$i..([Math]::Min($i + 2, $lines.Count - 1))] -join "`n")
+            $chunk = $chunk.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Build errors ${index}::$chunk"
+            if ($index -ge 9) { break }
+          }
+          Write-Output "Error lines: $($lines.Count)"
+
+      - name: Move artifact.
+        if: (env.UPLOAD_ARTIFACT == 'true') || (github.ref == 'refs/heads/nightly')
+        shell: pwsh
+        run: |
+          trap { Write-Output "::error title=Move artifact::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          $out = Join-Path $src 'out\Release'
+          New-Item -ItemType Directory -Force -Path artifact, symbols | Out-Null
+          # Batch 43 renamed the exe, older sources still build Telegram.exe.
+          if (Test-Path (Join-Path $out 'Telewhite.exe')) {
+            Move-Item (Join-Path $out 'Telewhite.exe') artifact\Telewhite.exe
+          } else {
+            Move-Item (Join-Path $out 'Telegram.exe') artifact\Telewhite.exe
+          }
+          Copy-Item (Join-Path $src 'LICENSE') artifact\LICENSE.txt
+          $d3d = Join-Path $out 'modules\x64\d3d\d3dcompiler_47.dll'
+          if (Test-Path $d3d) {
+            New-Item -ItemType Directory -Force -Path artifact\modules\x64\d3d | Out-Null
+            Copy-Item $d3d artifact\modules\x64\d3d\
+          }
+          # The linker map of this exe for build/telewhite_symbolize.py.
+          $map = Get-ChildItem -Path (Join-Path $src 'out') -Recurse -File -Include 'Telewhite.map', 'Telegram.map' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($map) {
+            Move-Item $map.FullName symbols\Telewhite.map
+          } else {
+            Write-Output '::warning title=Linker map::No Telewhite.map, the release goes without it.'
+          }
+      - uses: actions/upload-artifact@v7
+        name: Upload artifact.
+        if: (env.UPLOAD_ARTIFACT == 'true') || (github.ref == 'refs/heads/nightly')
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: artifact\
+          retention-days: 7
+
+      # The installer, the portable zip, the linker map and SHA256SUMS.txt.
+      - name: Release files.
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: pwsh
+        run: |
+          trap { Write-Output "::error title=Release files::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Compress-Archive -Path artifact\* -DestinationPath release\Telewhite-x64.zip -Force
+          if (Test-Path symbols\Telewhite.map) {
+            Compress-Archive -Path symbols\Telewhite.map -DestinationPath release\Telewhite-x64-map.zip -Force
+          }
+
+          $version = [regex]::Match(
+            (Get-Content -Raw (Join-Path $src 'Telegram\SourceFiles\core\version.h')),
+            'AppVersionStr = "([0-9.]+)"').Groups[1].Value
+          if (-not $version) { $version = '0.0.0' }
+          "TELEWHITE_VERSION=$version" >> $env:GITHUB_ENV
+
+          $iss = Join-Path $src 'Telegram\build\telewhite_setup.iss'
+          if (Test-Path $iss) {
+            # Inno Setup 6 or 7 (the runner image has 7 now), wherever it is.
+            $find = {
+              $found = @(Get-Command ISCC.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+              foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+                if ($root) {
+                  $found += @(Get-ChildItem -Path (Join-Path $root 'Inno Setup *\ISCC.exe') -ErrorAction SilentlyContinue |
+                    Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+                }
+              }
+              $found | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+            }
+            $iscc = & $find
+            if (-not $iscc) {
+              choco install innosetup --no-progress -y | Out-Host
+              $iscc = & $find
+            }
+            if (-not $iscc) { throw 'Inno Setup (ISCC.exe) is not found.' }
+            Write-Output "Inno Setup: $iscc"
+            $artifact = (Resolve-Path artifact).Path
+            $output = (Resolve-Path release).Path
+            $log = & $iscc /Q "/DMyAppVersion=$version" "/DMySourceSha=$env:SOURCE_SHA" "/DReleasePath=$artifact" "/DOutputDir=$output" $iss 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $log | Out-Host
+            if ($code -ne 0) {
+              $tail = ($log | Select-Object -Last 8) -join '%0A'
+              Write-Output "::error title=Installer::ISCC failed with $code.%0A$tail"
+              throw "ISCC failed with $code."
+            }
+          } else {
+            Write-Output '::warning title=Installer::No telewhite_setup.iss in these sources, the release goes without the installer.'
+          }
+
+          Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -Encoding ascii release\SHA256SUMS.txt
+          Get-Content release\SHA256SUMS.txt
+
+      - name: Verify the update metadata and release files.
+        if: success() && env.UPLOAD_ARTIFACT == 'true' && github.ref == 'refs/heads/beta/glass-754'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $full = $env:SOURCE_FULL_SHA
+          $version = $env:TELEWHITE_VERSION
+          $tag = "tw-$version-b$env:GITHUB_RUN_NUMBER"
+          $title = "Telewhite $version beta $env:SOURCE_SHA"
+          $source = "https://github.com/lucudar/tdesktop/tree/$full"
+          $src = Join-Path $env:TBUILD $env:REPO_NAME
+          $info = Join-Path $src 'Telegram/SourceFiles/telewhite'
+          $number = Get-Content -Raw (Join-Path $info 'telewhite_build_number.h')
+          $commit = Get-Content -Raw (Join-Path $info 'telewhite_build_info.h')
+          if ($full -ne $env:SOURCE_REF -or $version -ne '7.5.4' -or
+              !$number.Contains('TELEWHITE_BUILD_NUMBER "' + $env:GITHUB_RUN_NUMBER + '"') -or
+              !$commit.Contains('TELEWHITE_SOURCE_SHA "' + $env:SOURCE_SHA + '"')) {
+            throw 'The source or build number does not match the update metadata.'
+          }
+          $sums = Get-Content -LiteralPath 'release/SHA256SUMS.txt'
+          foreach ($name in 'Telewhite-x64.zip', 'Telewhite-setup-x64.exe', 'Telewhite-x64-map.zip') {
+            $hash = (Get-FileHash -LiteralPath "release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ("$hash  $name" -notin $sums) { throw "Missing or invalid checksum for $name" }
+          }
+          "Prepared $title ($tag) from $source" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the checked release files.
+        uses: actions/upload-artifact@v7
+        with:
+          name: Telewhite release ${{ github.run_number }}
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+
+      # Keep the out folder after a successful build, and after a failed
+      # build without a restored cache: then every object in it was built
+      # from these sources, so the next run compiles only what is left.
+      - name: Build cache size.
+        id: out-size
+        if: (success() || failure()) && env.ONLY_CACHE == 'false' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.cache-build.outputs.cache-matched-key == ''))
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:TBUILD "$env:REPO_NAME\out"
+          $size = (Get-ChildItem $out -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1GB
+          $line = 'Build folder: {0:N1} GB' -f $size
+          Write-Output "::notice title=Build cache::$line"
+          $line >> $env:GITHUB_STEP_SUMMARY
+          # 19 GB on disk took 1.6 GB in the cache (run 41850726014).
+          "big=$([int]($size -gt 30))" >> $env:GITHUB_OUTPUT
+
+      - name: Remember sources for the build cache.
+        id: sources
+        if: (success() || failure()) && env.ONLY_CACHE == 'false' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.cache-build.outputs.cache-matched-key == '')) && steps.out-size.outputs.big == '0'
+        shell: python
+        run: |
+          import os, subprocess
+          root = os.path.join(os.environ['TBUILD'], os.environ['REPO_NAME'])
+          listing = subprocess.run(
+              ['git', '-C', root, 'ls-files', '-s', '-z', '--recurse-submodules'],
+              capture_output=True, check=True).stdout.decode('utf-8')
+          count = 0
+          with open(os.path.join(root, 'out', 'telewhite-sources.txt'), 'w', encoding='utf-8', newline='\n') as f:
+              for entry in listing.split('\0'):
+                  if not entry:
+                      continue
+                  meta, _, path = entry.partition('\t')
+                  f.write(meta.split(' ')[1] + ' ' + path + '\n')
+                  count += 1
+          print(f'Remembered {count} sources.')
+
+      - name: Save build cache.
+        if: (success() || failure()) && steps.sources.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
+          key: ${{ steps.cache-build.outputs.cache-primary-key }}
