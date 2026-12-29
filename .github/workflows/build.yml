@@ -1,5 +1,5 @@
 name: Telewhite beta for Windows.
-run-name: Telewhite 7.5.4 • Windows x64
+run-name: Telewhite 7.6 • Windows x64
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ on:
     paths:
       - 'build-ref.txt'
       - '.github/workflows/build.yml'
+      - '.github/smoke-update.ps1'
 
 concurrency:
   group: build-${{ github.ref }}
@@ -224,6 +225,8 @@ jobs:
             ${{ env.LibrariesPath }}\cache_keys\*
             !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
           key: ${{ runner.OS }}-${{ matrix.arch }}-libs-release-${{ env.CACHE_KEY }}
+          # prepare.py rechecks each stage and its dependencies after restore.
+          restore-keys: ${{ runner.OS }}-${{ matrix.arch }}-libs-release-
 
       - name: Qt cache.
         id: cache-qt
@@ -233,6 +236,8 @@ jobs:
             ${{ env.LibrariesPath }}\[qQ]t[_-]*
             ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
           key: ${{ runner.OS }}-${{ matrix.arch }}-${{ matrix.qt || 'qt' }}-release-${{ env.CACHE_KEY }}
+          # prepare.py rechecks each stage and its dependencies after restore.
+          restore-keys: ${{ runner.OS }}-${{ matrix.arch }}-${{ matrix.qt || 'qt' }}-release-
 
       # Release libraries build breakpad's dump_syms, which needs ATL for the
       # pinned 14.44 toolset, while the runner image has ATL only for the latest.
@@ -618,7 +623,7 @@ jobs:
           $info = Join-Path $src 'Telegram/SourceFiles/telewhite'
           $number = Get-Content -Raw (Join-Path $info 'telewhite_build_number.h')
           $commit = Get-Content -Raw (Join-Path $info 'telewhite_build_info.h')
-          if ($full -ne $env:SOURCE_REF -or $version -ne '7.5.4' -or
+          if ($full -ne $env:SOURCE_REF -or $version -ne '7.6' -or
               !$number.Contains('TELEWHITE_BUILD_NUMBER "' + $env:GITHUB_RUN_NUMBER + '"') -or
               !$commit.Contains('TELEWHITE_SOURCE_SHA "' + $env:SOURCE_SHA + '"')) {
             throw 'The source or build number does not match the update metadata.'
@@ -680,3 +685,29 @@ jobs:
         with:
           path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}\out
           key: ${{ steps.cache-build.outputs.cache-primary-key }}
+
+  upgrade:
+    name: Upgrade from b97
+    needs: windows
+    if: github.repository == 'lucudar/telewhite-build' && github.ref == 'refs/heads/beta/glass-754'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch previous and candidate packages.
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download tw-7.4.1-b97 --repo $env:GITHUB_REPOSITORY --pattern Telewhite-x64.zip --dir previous
+          if ($LASTEXITCODE) { throw 'Could not download b97.' }
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name "Telewhite release $env:GITHUB_RUN_NUMBER" --dir release
+          if ($LASTEXITCODE) { throw 'Could not download candidate.' }
+      - name: Test the actual installer, profile and restart.
+        shell: pwsh
+        run: ./.github/smoke-update.ps1
