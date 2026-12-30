@@ -42,8 +42,8 @@ function Close-TelewhiteTestCopy([System.Diagnostics.Process] $App) {
 
 New-Item $root -ItemType Directory | Out-Null
 $previous = 'previous\Telewhite-x64.zip'
-if ((Get-FileHash -LiteralPath $previous).Hash -ne 'b710a9ef731f8dccf04fe1dc036f2308b6a6df7d2c458eab5d01259d6846fbd6') {
-    throw 'The b103 fixture differs from the published archive.'
+if ((Get-FileHash -LiteralPath $previous).Hash -ne 'd3347476f98b282a45787bf27961f7e062a996f6f05bcc86e076400cd0688c27') {
+    throw 'The b105 fixture differs from the published archive.'
 }
 Expand-Archive -LiteralPath $previous -DestinationPath $dir
 Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $root 'expected')
@@ -55,11 +55,11 @@ Set-Content (Join-Path $dir 'tdata\experimental_options.json') '{"skip-url-schem
 Set-Content $marker $env:GITHUB_RUN_ID -Encoding ascii
 $before = Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList '-noupdate'
 Wait-TelewhiteCondition {
-    if ($before.HasExited) { throw "b103 quit during startup ($($before.ExitCode))." }
+    if ($before.HasExited) { throw "b105 quit during startup ($($before.ExitCode))." }
     (Test-Path $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'Qt version:')
-} 'b103 did not finish starting.'
+} 'b105 did not finish starting.'
 if (!(Select-String -Quiet -LiteralPath $log -SimpleMatch 'Launched version: 7006000')) {
-    throw 'The starting app is not b103 of 7.6.'
+    throw 'The starting app is not b105 of 7.6.'
 }
 Write-Output 'Previous beta running with a fresh test profile.'
 
@@ -85,4 +85,4 @@ if ($after.Count -ne 1) { throw 'Expected exactly one restarted process in the i
 $null = $after[0].Handle
 if ($after[0].WaitForExit(6000)) { throw 'The updated app did not remain open.' }
 Close-TelewhiteTestCopy $after[0]
-"Verified b103 -> b$env:GITHUB_RUN_NUMBER on Windows x64, with matching installed and portable binaries, preserved test profile marker, window startup and graceful exit." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+"Verified b105 -> b$env:GITHUB_RUN_NUMBER on Windows x64, with matching installed and portable binaries, preserved test profile marker, window startup and graceful exit." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
