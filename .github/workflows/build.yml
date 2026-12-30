@@ -687,7 +687,7 @@ jobs:
           key: ${{ steps.cache-build.outputs.cache-primary-key }}
 
   upgrade:
-    name: Upgrade from b97
+    name: Upgrade from b103
     needs: windows
     if: github.repository == 'lucudar/telewhite-build' && github.ref == 'refs/heads/beta/glass-754'
     runs-on: windows-latest
@@ -704,7 +704,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download tw-7.4.1-b97 --repo $env:GITHUB_REPOSITORY --pattern Telewhite-x64.zip --dir previous
+          gh release download tw-7.6-b103 --repo $env:GITHUB_REPOSITORY --pattern Telewhite-x64.zip --dir previous
           if ($LASTEXITCODE) { throw 'Could not download b97.' }
           gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name "Telewhite release $env:GITHUB_RUN_NUMBER" --dir release
           if ($LASTEXITCODE) { throw 'Could not download candidate.' }
